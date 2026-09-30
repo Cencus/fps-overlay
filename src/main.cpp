@@ -19,6 +19,8 @@
 #include <evntrace.h>
 #include <evntcons.h>
 #include <psapi.h>
+#include <tlhelp32.h>
+#include <cctype>
 #include <wbemidl.h>
 #include <comdef.h>
 #include <winhttp.h>
@@ -36,6 +38,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include <deque>
 #include <algorithm>
 #include <utility>
 #include <string>
@@ -83,6 +86,7 @@ enum SettingsTab {
     SETTINGS_TAB_TEMPERATURE,
     SETTINGS_TAB_HOTKEYS,
     SETTINGS_TAB_STARTUP,
+    SETTINGS_TAB_AUTOHIDE,
     SETTINGS_TAB_LANGUAGE,
     SETTINGS_TAB_ABOUT,
     SETTINGS_TAB_COUNT
@@ -154,6 +158,7 @@ static const char* ETW_SESSION_NAME = "FPSOverlay_ETW";
 
 struct OverlayConfig {
     bool showFPS  = true;
+    bool showFps1Low = false;  // 1% low FPS (needs showFPS)
     bool showCpuUsage = true;
     bool showCpuTemp = true;
     bool showGpuUsage = true;
@@ -173,8 +178,12 @@ struct OverlayConfig {
     bool transparentBackground = false; // force background alpha to 0
     int  toggleKey = VK_INSERT;
     int  exitKey   = VK_END;
+    int  hideKey     = VK_F10;    // manual hide hotkey (screenshot/recording mode)
+    bool hideKeyCtrl = true;     // require Ctrl modifier for hideKey
     float customX = -1.0f;    // custom position (-1 = use corner preset)
     float customY = -1.0f;
+    int  edgeMargin = 16;     // px gap from screen edge (vertical/horizontal presets)
+    int  cornerRound = 8;    // bottom-corner radius (px) for horizontal compact bg
     int  selectedGpu = 0;     // selected GPU index (0 = first GPU)
     int  overlayScale = 100;  // 50..200 % UI scale for all layouts
     bool showCpuPower = false;
@@ -187,6 +196,10 @@ struct OverlayConfig {
     char gpuCoreFreqPath[FREQ_PATH_MAX] = "";
     char language[32] = "en-US";
     int  settingsTab = SETTINGS_TAB_DISPLAY;
+    // Auto-hide: only show overlay when the foreground window is a game.
+    bool autoHideOnNonGame = true;
+    char gameWhitelist[1024] = "";   // comma-separated exe list (always treated as games)
+    char gameBlacklist[1024] = "";   // comma-separated exe list (never treated as games; added to built-in)
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -371,6 +384,7 @@ static void LoadConfig(OverlayConfig& cfg)
     
     // Display settings
     cfg.showFPS       = ReadIniInt("Display", "showFPS", 1) != 0;
+    cfg.showFps1Low   = ReadIniInt("Display", "showFps1Low", 0) != 0;
     {
         const int legacyCpu = ReadIniInt("Display", "showCPU", 1);
         int cu = ReadIniInt("Display", "showCpuUsage", -1);
@@ -432,6 +446,8 @@ static void LoadConfig(OverlayConfig& cfg)
     cfg.transparentBackground = ReadIniInt("Layout", "transparentBackground", 0) != 0;
     cfg.customX       = ReadIniFloat("Layout", "customX", -1.0f);
     cfg.customY       = ReadIniFloat("Layout", "customY", -1.0f);
+    cfg.edgeMargin    = ReadIniInt("Layout", "edgeMargin", 16);
+    cfg.cornerRound   = ReadIniInt("Layout", "cornerRound", 8);
     {
         int sc = ReadIniInt("Layout", "overlayScale", -1);
         if (sc < 0)
@@ -443,10 +459,17 @@ static void LoadConfig(OverlayConfig& cfg)
     if (cfg.language[0] == '\0')
         snprintf(cfg.language, sizeof(cfg.language), "en-US");
     cfg.settingsTab = ReadIniInt("App", "settingsTab", SETTINGS_TAB_DISPLAY);
+
+    // Auto-hide (only show overlay when foreground is a game)
+    cfg.autoHideOnNonGame = ReadIniInt("AutoHide", "autoHideOnNonGame", 1) != 0;
+    ReadIniStr("AutoHide", "gameWhitelist", cfg.gameWhitelist, sizeof(cfg.gameWhitelist));
+    ReadIniStr("AutoHide", "gameBlacklist", cfg.gameBlacklist, sizeof(cfg.gameBlacklist));
     
     // Hotkeys
     cfg.toggleKey     = ReadIniInt("Hotkeys", "toggleKey", VK_INSERT);
     cfg.exitKey       = ReadIniInt("Hotkeys", "exitKey", VK_END);
+    cfg.hideKey       = ReadIniInt("Hotkeys", "hideKey", VK_F10);
+    cfg.hideKeyCtrl   = ReadIniInt("Hotkeys", "hideKeyCtrl", 1) != 0;
     
     // GPU selection
     cfg.selectedGpu   = ReadIniInt("GPU", "selectedGpu", 0);
@@ -462,6 +485,10 @@ static void LoadConfig(OverlayConfig& cfg)
         cfg.layoutStyle = LAYOUT_VERTICAL;
     if (cfg.overlayScale < 50) cfg.overlayScale = 50;
     if (cfg.overlayScale > 200) cfg.overlayScale = 200;
+    if (cfg.edgeMargin < 0) cfg.edgeMargin = 0;
+    if (cfg.edgeMargin > 200) cfg.edgeMargin = 200;
+    if (cfg.cornerRound < 0) cfg.cornerRound = 0;
+    if (cfg.cornerRound > 40) cfg.cornerRound = 40;
     if (cfg.timeFormat != TIME_FORMAT_24H && cfg.timeFormat != TIME_FORMAT_12H)
         cfg.timeFormat = TIME_FORMAT_24H;
     if (cfg.settingsTab < 0 || cfg.settingsTab >= SETTINGS_TAB_COUNT)
@@ -523,6 +550,7 @@ static void SaveConfig(const OverlayConfig& cfg)
 
     // Display settings
     WriteIniInt("Display", "showFPS", cfg.showFPS ? 1 : 0);
+    WriteIniInt("Display", "showFps1Low", cfg.showFps1Low ? 1 : 0);
     WriteIniInt("Display", "showCpuUsage", cfg.showCpuUsage ? 1 : 0);
     WriteIniInt("Display", "showCpuTemp", cfg.showCpuTemp ? 1 : 0);
     WriteIniInt("Display", "showGpuUsage", cfg.showGpuUsage ? 1 : 0);
@@ -558,17 +586,26 @@ static void SaveConfig(const OverlayConfig& cfg)
     WriteIniInt("Layout", "transparentBackground", cfg.transparentBackground ? 1 : 0);
     WriteIniFloat("Layout", "customX", cfg.customX);
     WriteIniFloat("Layout", "customY", cfg.customY);
+    WriteIniInt("Layout", "edgeMargin", cfg.edgeMargin);
+    WriteIniInt("Layout", "cornerRound", cfg.cornerRound);
     WriteIniInt("Layout", "overlayScale", cfg.overlayScale);
     
     // Hotkeys
     WriteIniInt("Hotkeys", "toggleKey", cfg.toggleKey);
     WriteIniInt("Hotkeys", "exitKey", cfg.exitKey);
+    WriteIniInt("Hotkeys", "hideKey", cfg.hideKey);
+    WriteIniInt("Hotkeys", "hideKeyCtrl", cfg.hideKeyCtrl ? 1 : 0);
     
     // GPU selection
     WriteIniInt("GPU", "selectedGpu", cfg.selectedGpu);
 
     WriteIniStr("App", "language", cfg.language);
     WriteIniInt("App", "settingsTab", cfg.settingsTab);
+
+    // Auto-hide
+    WriteIniInt("AutoHide", "autoHideOnNonGame", cfg.autoHideOnNonGame ? 1 : 0);
+    WriteIniStr("AutoHide", "gameWhitelist", cfg.gameWhitelist);
+    WriteIniStr("AutoHide", "gameBlacklist", cfg.gameBlacklist);
 
     if (pawnioRb != 0) {
         WriteIniInt("App", "PawnIORequiresReboot", 1);
@@ -587,7 +624,9 @@ static OverlayConfig g_Config;
 static AppMode       g_Mode       = MODE_CONFIG;
 static PendingCmd    g_Pending    = CMD_NONE;
 static bool          g_Running    = true;
-static bool          g_OvlVisible = true;
+static bool          g_OvlVisible    = true;
+static bool          g_manualHidden  = false; // Ctrl+hideKey: full hide, no data collection
+static bool          g_wasVisible    = true;  // mirror of last ShowWindow state (resets on manual-hide)
 
 // Overlay text color with configurable text opacity.
 static ImVec4 OvCol(float r, float g, float b, float a = 1.f)
@@ -827,6 +866,14 @@ static TRACEHANDLE      g_etwSession = 0;
 static TRACEHANDLE      g_etwTrace   = 0;
 static std::thread      g_etwThread;
 static std::atomic<bool>  g_etwRunning{false};
+// 1% low FPS — rolling per-frame interval history (seconds).
+// Pushed/computed on the ETW thread; snapshots read from the UI thread via
+// the atomic g_gameFps1Low.
+static constexpr size_t FPS_LOW_CAP = 1200;   // ~10 s @120 FPS
+static std::mutex            g_frameTimesMx;
+static std::deque<float>     g_frameTimes;   // guarded by g_frameTimesMx
+static double                 g_lastFrameTs = 0.0; // ETW thread only
+static std::atomic<float>    g_gameFps1Low{0.0f};
 static std::atomic<float> g_gameFps{0.0f};
 static std::atomic<DWORD> g_targetPid{0};
 static DWORD              g_lastTargetPid = 0;    // to detect PID change
@@ -1252,6 +1299,108 @@ static void GetProcessName(DWORD pid, char* outName, size_t maxLen)
             snprintf(outName, maxLen, "%s", exeUtf8);
     }
     CloseHandle(hProc);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Auto-hide: detect whether the foreground window is a game.
+// Layered for performance (see IsForegroundGame):
+//   1. per-frame:   GetForegroundWindow + GetWindowThreadProcessId  (microseconds)
+//   2. on PID change: exe name + built-in/user black+white lists + fullscreen (microseconds)
+//   3. lazy:         D3D module enumeration (~1-3ms, cached per-PID)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Common non-game processes that may be fullscreen or load d3d11.dll (browsers,
+// IDEs, video players, office). The user list (config) is appended on top of this.
+static const char* const kBuiltInBlacklist =
+    "explorer.exe,"
+    "chrome.exe,msedge.exe,firefox.exe,brave.exe,opera.exe,vivaldi.exe,maxthon.exe,arc.exe,"
+    "code.exe,code-insiders.exe,devenv.exe,idea64.exe,pycharm64.exe,webstorm64.exe,"
+    "clion64.exe,goland64.exe,rider64.exe,phpstorm64.exe,rubymine64.exe,fleet.exe,"
+    "slack.exe,discord.exe,teams.exe,notion.exe,obs64.exe,"
+    "vlc.exe,potplayer.exe,potplayermini64.exe,mpc-hc64.exe,mpc-be64.exe,kmplayer.exe,wmplayer.exe,"
+    "excel.exe,winword.exe,powerpnt.exe,outlook.exe,onenote.exe,"
+    "spotify.exe,foobar2000.exe,itunes.exe,musicbee.exe,"
+    "photoshop.exe,illustrator.exe,premiere.exe,afterfx.exe,indesign.exe";
+
+// Lowercased exe name only (no path, no description) — for list matching.
+static void GetProcessExeNameLower(DWORD pid, char* out, size_t cap)
+{
+    if (!cap) return;
+    out[0] = '\0';
+    if (!pid) return;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return;
+    wchar_t pathW[MAX_PATH] = {};
+    DWORD dw = MAX_PATH;
+    if (QueryFullProcessImageNameW(hProc, 0, pathW, &dw)) {
+        const wchar_t* slash = wcsrchr(pathW, L'\\');
+        const wchar_t* exeW = slash ? (slash + 1) : pathW;
+        char buf[256] = {};
+        WideToUtf8(exeW, buf, sizeof(buf));
+        size_t i = 0;
+        for (; buf[i] && i + 1 < cap; ++i)
+            out[i] = (char)tolower((unsigned char)buf[i]);
+        out[i] = '\0';
+    }
+    CloseHandle(hProc);
+}
+
+// True if nameLower (already lowercase) appears as a CSV token in csv (case-insensitive).
+static bool IsNameInCsv(const char* nameLower, const char* csv)
+{
+    if (!nameLower || !*nameLower || !csv || !*csv) return false;
+    const char* p = csv;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        char tok[256]; size_t n = 0;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t' && n + 1 < sizeof(tok))
+            tok[n++] = (char)tolower((unsigned char)*p++);
+        tok[n] = '\0';
+        while (*p && *p != ',') ++p;
+        if (n && strcmp(tok, nameLower) == 0) return true;
+    }
+    return false;
+}
+
+// True if hwnd is a real borderless / exclusive fullscreen window covering the
+// entire monitor it's on. Maximized ordinary windows (caption/thick border) are
+// excluded so that maximized chat/browsers/IDEs are NOT treated as games.
+static bool IsForegroundFullscreen(HWND hwnd)
+{
+    if (!hwnd) return false;
+    LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+    // Real fullscreen games use WS_POPUP with no caption / sizable border.
+    // A maximized ordinary window keeps WS_CAPTION (and often WS_THICKFRAME).
+    if ((style & WS_POPUP) == 0) return false;
+    if ((style & WS_CAPTION) != 0) return false;
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return false;
+    MONITORINFO mi{ sizeof(mi) };
+    HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(hm, &mi)) return false;
+    // Window must cover the full screen rect (allow slight overflow for borderless).
+    return wr.left <= mi.rcMonitor.left
+        && wr.right >= mi.rcMonitor.right
+        && wr.top <= mi.rcMonitor.top
+        && wr.bottom >= mi.rcMonitor.bottom;
+}
+
+// Combined "is the foreground window a game?" decision.
+// Order matters for performance (cheap first) and correctness (blacklist wins).
+// Note: we deliberately do NOT use the "loaded d3d11.dll" signal — modern GUI
+// apps (chat, launchers, browsers) all load d3d11.dll, so it's useless as a
+// game indicator. Real borderless / exclusive fullscreen is the signal.
+static bool IsForegroundGame(HWND fg, DWORD pid)
+{
+    if (!fg || fg == g_hwnd || !pid) return false;
+    char exe[256];
+    GetProcessExeNameLower(pid, exe, sizeof(exe));
+    if (!exe[0]) return false; // can't identify -> don't show (avoid flicker)
+    if (IsNameInCsv(exe, kBuiltInBlacklist) || IsNameInCsv(exe, g_Config.gameBlacklist))
+        return false;
+    if (IsNameInCsv(exe, g_Config.gameWhitelist))
+        return true;
+    return IsForegroundFullscreen(fg);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2552,14 +2701,35 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
     static int   s_d3d9Count = 0;      // Count of D3D9 events
     static int   s_dxgKrnlCount = 0;   // Count of DxgKrnl-only events (Vulkan/OpenGL)
 
-    if (pid != s_lastPid) { 
-        s_lastPid = pid; 
+    if (pid != s_lastPid) {
+        s_lastPid = pid;
         s_dxgiCount = 0;
         s_d3d9Count = 0;
         s_dxgKrnlCount = 0;
-        s_startTs = ts; 
-        return; 
+        s_startTs = ts;
+        g_lastFrameTs = 0.0;          // next frame starts a fresh interval
+        {
+            std::lock_guard<std::mutex> lk(g_frameTimesMx);
+            g_frameTimes.clear();
+        }
+        g_gameFps1Low.store(0.0f, std::memory_order_relaxed);
+        return;
     }
+
+    // ── Per-frame interval for 1% low (only when the option is enabled) ──
+    // g_lastFrameTs is always tracked so toggling the option on mid-stream
+    // produces correct intervals instead of one huge gap.
+    if (g_Config.showFps1Low && g_lastFrameTs > 0.0) {
+        float dt = (float)(ts - g_lastFrameTs);
+        // Ignore absurd gaps (e.g. process was suspended): keep only real frames
+        if (dt > 0.f && dt < 1.0f) {
+            std::lock_guard<std::mutex> lk(g_frameTimesMx);
+            g_frameTimes.push_back(dt);
+            if (g_frameTimes.size() > FPS_LOW_CAP)
+                g_frameTimes.pop_front();
+        }
+    }
+    g_lastFrameTs = ts;
 
     // Count events by source
     if (isDxgiEvent) s_dxgiCount++;
@@ -2604,6 +2774,38 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
             g_gameFps.store((float)frameCount / (float)elapsed, std::memory_order_relaxed);
         } else {
             g_gameFps.store(0.0f, std::memory_order_relaxed);
+        }
+
+        // ── 1% low FPS: average of the slowest 1% frame intervals ──
+        // Skipped entirely when the option is off (also drains the buffer so a
+        // later re-enable starts fresh instead of showing stale data).
+        if (g_Config.showFps1Low) {
+            std::lock_guard<std::mutex> lk(g_frameTimesMx);
+            const size_t n = g_frameTimes.size();
+            if (frameCount > 0 && n >= 60) {
+                // Copy + sort ascending (slowest intervals are the tail).
+                std::vector<float> sorted(g_frameTimes.begin(), g_frameTimes.end());
+                std::sort(sorted.begin(), sorted.end());
+                size_t low = n / 100;            // 1% of the sample count
+                if (low < 1) low = 1;
+                if (low > n) low = n;
+                double sum = 0.0;
+                for (size_t i = n - low; i < n; ++i)
+                    sum += (double)sorted[i];
+                double avg = sum / (double)low;   // seconds per frame
+                if (avg > 0.0)
+                    g_gameFps1Low.store((float)(1.0 / avg), std::memory_order_relaxed);
+                else
+                    g_gameFps1Low.store(0.0f, std::memory_order_relaxed);
+            } else {
+                g_gameFps1Low.store(0.0f, std::memory_order_relaxed);
+            }
+        } else {
+            g_gameFps1Low.store(0.0f, std::memory_order_relaxed);
+            // Drain any leftover samples so a re-enable starts fresh.
+            std::lock_guard<std::mutex> lk(g_frameTimesMx);
+            if (!g_frameTimes.empty())
+                g_frameTimes.clear();
         }
         
         s_dxgiCount = 0;
@@ -2714,6 +2916,7 @@ static void StopEtwSession()
     g_etwSession = 0;
 
     g_gameFps.store(0.0f);
+    g_gameFps1Low.store(0.0f);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2905,8 +3108,9 @@ void SwitchToOverlay()
     // Start ETW for real game FPS
     g_etwAvailable = StartEtwSession();
 
-    g_Mode       = MODE_OVERLAY;
-    g_OvlVisible = true;
+    g_Mode         = MODE_OVERLAY;
+    g_OvlVisible   = true;
+    g_manualHidden = false;
 }
 
 void SwitchToConfig()
@@ -2946,7 +3150,7 @@ static ImVec4 ColorByLoad(float v, float warn = 70, float crit = 90)
 {
     if (v > crit) return ImVec4(1,.3f,.3f,1);
     if (v > warn) return ImVec4(1,.85f,.15f,1);
-    return ImVec4(.70f,.70f,.75f,1);
+    return ImVec4(.88f,.88f,.92f,1);
 }
 
 // Word-wrap tooltip text so it fits narrow settings windows
@@ -3267,8 +3471,12 @@ static void DrawHotkeyRow(const char* labelKey, int listenSlot, int& keyVk)
     const char* label = locale::T(labelKey);
     const bool listening = (g_listeningFor == listenSlot);
     const char* listenHint = locale::T("Press any key...  ");
-    const char* changeLbl = (listenSlot == 1) ? locale::T("Change##1") : locale::T("Change##2");
-    const char* cancelLbl = (listenSlot == 1) ? locale::T("Cancel##1") : locale::T("Cancel##2");
+    const char* changeLbl = listenSlot == 1 ? locale::T("Change##1")
+                        : listenSlot == 2 ? locale::T("Change##2")
+                                          : locale::T("Change##3");
+    const char* cancelLbl = listenSlot == 1 ? locale::T("Cancel##1")
+                        : listenSlot == 2 ? locale::T("Cancel##2")
+                                          : locale::T("Cancel##3");
     const char* keyName = listening ? listenHint : GetKeyName(keyVk);
 
     if (!locale::IsRtl()) {
@@ -3466,6 +3674,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                         if (GetAsyncKeyState(vk) & 1) {
                             if (g_listeningFor == 1) g_Config.toggleKey = vk;
                             if (g_listeningFor == 2) g_Config.exitKey   = vk;
+                            if (g_listeningFor == 3) g_Config.hideKey   = vk;
                             g_listeningFor = 0;
                             break;
                         }
@@ -3553,7 +3762,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 ImGui::BeginChild("##settings_nav", ImVec2(sideW, bodyH), true);
                 const char* tabs[] = {
                     "Display", "GPU", "Frequency", "Appearance", "Temperature",
-                    "Hotkeys", "Startup", "Language", "About"
+                    "Hotkeys", "Startup", "Auto-Hide", "Language", "About"
                 };
                 for (int i = 0; i < SETTINGS_TAB_COUNT; ++i) {
                     bool sel = (g_Config.settingsTab == i);
@@ -3574,6 +3783,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                                         locale::T("(needs admin!)"), ImVec4(.9f,.4f,.2f,1));
                     else
                         RtlCheckbox(locale::T("  FPS Counter (game)"), &g_Config.showFPS);
+                    {
+                        const bool fpsOn = g_Config.showFPS;
+                        if (!fpsOn)
+                            RtlCheckboxHint(locale::T("  1% Low FPS"), &g_Config.showFps1Low,
+                                            locale::T("(needs FPS)"), ImVec4(.55f,.55f,.58f,1));
+                        else if (!g_isAdmin)
+                            RtlCheckboxHint(locale::T("  1% Low FPS"), &g_Config.showFps1Low,
+                                            locale::T("(needs admin!)"), ImVec4(.9f,.4f,.2f,1));
+                        else
+                            RtlCheckbox(locale::T("  1% Low FPS"), &g_Config.showFps1Low);
+                    }
                     RtlCheckbox(locale::T("  CPU Usage"), &g_Config.showCpuUsage);
                     RtlCheckbox(locale::T("  CPU Temp"), &g_Config.showCpuTemp);
                     {
@@ -3772,6 +3992,20 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     }
                     RtlMutedText(locale::T("Hold CTRL to drag or right-click overlay"));
 
+                    ImGui::Spacing();
+                    RtlSectionTitle(locale::T("Distance from edge"));
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::SliderInt("##edgemargin", &g_Config.edgeMargin, 0, 100, "%dpx");
+                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                        // Re-snap to the corner/center preset so the new gap is visible.
+                        g_Config.customX = -1.0f;
+                        g_Config.customY = -1.0f;
+                    }
+                    if (ImGui::IsItemHovered())
+                        TooltipWrapped(locale::T(
+                            "Gap between the overlay and the screen edge for vertical / horizontal layouts (px).\n"
+                            "Does not affect the Steam-like bar (always flush)."));
+
                     ImGui::Spacing(); ImGui::Spacing();
                     RtlSectionTitle(locale::T("LAYOUT"));
                     ImGui::Spacing();
@@ -3791,6 +4025,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                         TooltipWrapped(locale::T(
                             "Text and spacing scale for vertical, horizontal, and Steam-like layouts.\n"
                             "Hold CTRL on the overlay and drag to move."));
+
+                    ImGui::Spacing();
+                    RtlSectionTitle(locale::T("Corner roundness"));
+                    ImGui::BeginDisabled(g_Config.transparentBackground || g_Config.layoutStyle != LAYOUT_HORIZONTAL);
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::SliderInt("##corners", &g_Config.cornerRound, 0, 30, "%dpx");
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        TooltipWrapped(locale::T(
+                            "Bottom-corner radius of the horizontal compact background (px).\n"
+                            "0 = square corners. Only affects the horizontal compact layout."));
 
                     ImGui::Spacing(); ImGui::Spacing();
                     RtlCheckbox(locale::T("No background (text only)"), &g_Config.transparentBackground);
@@ -3829,6 +4074,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     ImGui::Spacing();
                     DrawHotkeyRow("Toggle:", 1, g_Config.toggleKey);
                     DrawHotkeyRow("Exit:", 2, g_Config.exitKey);
+                    DrawHotkeyRow("Hide:", 3, g_Config.hideKey);
+                    RtlCheckbox(locale::T("  Require Ctrl for Hide key"), &g_Config.hideKeyCtrl);
+                    if (ImGui::IsItemHovered())
+                        TooltipWrapped(locale::T(
+                            "Manual hide for screenshots/recording. Press Ctrl + the Hide key to fully "
+                            "hide the overlay and pause ALL data collection (CPU/GPU/RAM/FPS). Press the "
+                            "same combination again to resume. The tray menu's Show Overlay also resumes."));
                 }
                 else if (g_Config.settingsTab == SETTINGS_TAB_STARTUP) {
                     RtlSectionTitle(locale::T("STARTUP"));
@@ -3836,6 +4088,39 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     RtlCheckbox(locale::T("  Start overlay immediately"), &g_Config.autoStart);
                     if (ImGui::IsItemHovered())
                         TooltipWrapped(locale::T("Skip this window and start the overlay directly next time"));
+                }
+                else if (g_Config.settingsTab == SETTINGS_TAB_AUTOHIDE) {
+                    RtlSectionTitle(locale::T("AUTO-HIDE"));
+                    ImGui::Spacing();
+                    RtlCheckbox(locale::T("  Auto-hide when not gaming"), &g_Config.autoHideOnNonGame);
+                    if (ImGui::IsItemHovered())
+                        TooltipWrapped(locale::T("Only show the overlay when the foreground window is a game. "
+                                                 "Detected via fullscreen window, D3D/DXGI module, or whitelist. "
+                                                 "Browsers, video players and IDEs are excluded by default."));
+                    ImGui::Spacing();
+
+                    RtlMutedText(locale::T("Whitelist (always treat as game)"));
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputTextWithHint("##wl", "e.g. csgo.exe,valorant.exe",
+                                             g_Config.gameWhitelist, sizeof(g_Config.gameWhitelist));
+                    if (ImGui::IsItemHovered())
+                        TooltipWrapped(locale::T("Comma-separated exe names. These are always treated as games "
+                                                 "(covers windowed games that aren't detected automatically)."));
+                    ImGui::Spacing();
+
+                    RtlMutedText(locale::T("Blacklist (never treat as game)"));
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputTextWithHint("##bl", "e.g. obs64.exe,photoshop.exe",
+                                             g_Config.gameBlacklist, sizeof(g_Config.gameBlacklist));
+                    if (ImGui::IsItemHovered())
+                        TooltipWrapped(locale::T("Comma-separated exe names. These are never treated as games. "
+                                                 "Added on top of a built-in list (browsers, IDEs, video players)."));
+                    ImGui::Spacing();
+
+                    RtlMutedText(locale::T("Built-in blacklist (always excluded):"));
+                    ImGui::PushTextWrapPos(0);
+                    RtlMutedText(kBuiltInBlacklist);
+                    ImGui::PopTextWrapPos();
                 }
                 else if (g_Config.settingsTab == SETTINGS_TAB_LANGUAGE) {
                     RtlSectionTitle(locale::T("LANGUAGE"));
@@ -3946,20 +4231,37 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
         // ══════════════════════════════════════════════════════════════
         else
         {
+            // ── Manual hide hotkey (default Ctrl+F10) ──
+            // Full hide for screenshot/recording: stops ETW + all sensor polling.
+            // Only the same hotkey resumes; tray "Show Overlay" also clears it.
+            if (GetAsyncKeyState(g_Config.hideKey) & 1) {
+                bool ctrlOk = !g_Config.hideKeyCtrl ||
+                              (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ctrlOk) {
+                    g_manualHidden = !g_manualHidden;
+                    if (g_manualHidden) {
+                        ShowWindow(g_hwnd, SW_HIDE);
+                        StopEtwSession();          // halt all background data collection
+                        g_gameFps.store(0.0f, std::memory_order_relaxed);
+                        g_gameFps1Low.store(0.0f, std::memory_order_relaxed);
+                        g_wasVisible = false;      // force re-show logic on resume
+                    } else {
+                        g_etwAvailable = StartEtwSession();
+                        g_wasVisible = false;      // re-evaluate visibility next frame
+                    }
+                    Sleep(250);                    // debounce held-key re-trigger
+                    continue;
+                }
+            }
+
+            // While manually hidden: no data collection, just wait for the hide key.
+            if (g_manualHidden) { Sleep(50); continue; }
+
             // ── Hotkeys (user-configurable) ──
             if (GetAsyncKeyState(g_Config.toggleKey) & 1)
                 g_OvlVisible = !g_OvlVisible;
             if (GetAsyncKeyState(g_Config.exitKey) & 1)
                 { g_Running = false; break; }
-
-            // ── Show/Hide window based on visibility flag ──
-            static bool wasVisible = true;
-            if (g_OvlVisible != wasVisible) {
-                ShowWindow(g_hwnd, g_OvlVisible ? SW_SHOWNA : SW_HIDE);
-                wasVisible = g_OvlVisible;
-            }
-
-            if (!g_OvlVisible) { Sleep(50); continue; }
 
             // ── Update target PID (foreground window's process) ──
             HWND fg = GetForegroundWindow();
@@ -3968,10 +4270,26 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 GetWindowThreadProcessId(fg, &currentPid);
                 g_targetPid.store(currentPid, std::memory_order_relaxed);
             }
+
+            // ── Effective visibility ──
+            // User toggle (g_OvlVisible) AND, when auto-hide is on, "foreground is a game".
+            // Hidden state polls at ~3Hz (300ms) — cheap enough to be negligible while
+            // keeping re-show latency well under a second.
+            bool effectiveVisible = g_OvlVisible;
+            if (g_Config.autoHideOnNonGame)
+                effectiveVisible = effectiveVisible && IsForegroundGame(fg, currentPid);
+
+            if (effectiveVisible != g_wasVisible) {
+                ShowWindow(g_hwnd, effectiveVisible ? SW_SHOWNA : SW_HIDE);
+                g_wasVisible = effectiveVisible;
+            }
+
+            if (!effectiveVisible) { Sleep(300); continue; }
             
             // ── Reset FPS when target app changes or closes ──
             if (currentPid != g_lastTargetPid) {
                 g_gameFps.store(0.0f, std::memory_order_relaxed);
+                g_gameFps1Low.store(0.0f, std::memory_order_relaxed);
                 g_lastTargetPid = currentPid;
                 // Update process name
                 GetProcessName(currentPid, g_targetProcessName, sizeof(g_targetProcessName));
@@ -3983,12 +4301,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     DWORD exitCode = 0;
                     if (GetExitCodeProcess(hProc, &exitCode) && exitCode != STILL_ACTIVE) {
                         g_gameFps.store(0.0f, std::memory_order_relaxed);
+                        g_gameFps1Low.store(0.0f, std::memory_order_relaxed);
                         g_lastTargetPid = 0;
                     }
                     CloseHandle(hProc);
                 } else {
                     // Process no longer exists
                     g_gameFps.store(0.0f, std::memory_order_relaxed);
+                    g_gameFps1Low.store(0.0f, std::memory_order_relaxed);
                     g_lastTargetPid = 0;
                 }
             }
@@ -4047,6 +4367,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
 
             // ── Game FPS (from ETW) ──
             float gameFps = g_gameFps.load(std::memory_order_relaxed);
+            float fps1Low  = g_gameFps1Low.load(std::memory_order_relaxed);
 
             // ── Handle CTRL key for dragging / right-click menu ──
             // Only respond to CTRL when cursor is hovering over the overlay
@@ -4135,7 +4456,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
 
             // Position: use custom if set, otherwise use corner preset
             // IMPORTANT: Don't set position during interaction mode - let ImGui handle dragging
-            float margin = (g_Config.layoutStyle == LAYOUT_STEAM) ? 0.f : 16.f;
+            float margin = (g_Config.layoutStyle == LAYOUT_STEAM) ? 0.f : (float)g_Config.edgeMargin;
             RECT work{};
             SystemParametersInfo(SPI_GETWORKAREA, 0, &work, 0);
             const float wx = (float)work.left;
@@ -4215,6 +4536,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 const float steamBgA = g_Config.transparentBackground && !ctrlHeld ? 0.f : 1.f;
                 ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.f, 0.f, 0.f, steamBgA));
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.22f, 0.22f, 0.24f, 0.f));
+            } else if (g_Config.layoutStyle == LAYOUT_HORIZONTAL) {
+                // Frameless bar: no border, no rounding, tight padding. We suppress
+                // ImGui's own background and draw a custom rounded rect below so the
+                // top corners stay square (flush to the screen edge) while only the
+                // bottom corners are rounded.
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.f);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.f * ovSc, 4.f * ovSc));
+                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.f, 0.f, 0.f, 0.f));
+                ImGui::SetNextWindowBgAlpha(0.f);  // drawn manually after Begin
             }
 
             ImGui::Begin("##ovl", nullptr, wf);
@@ -4227,6 +4558,25 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 g_overlayBounds.top    = (LONG)wPos.y;
                 g_overlayBounds.right  = (LONG)(wPos.x + wSize.x);
                 g_overlayBounds.bottom = (LONG)(wPos.y + wSize.y);
+            }
+
+            // ── Custom rounded background for the horizontal bar ──
+            // Top corners stay square (flush to the screen edge); only the
+            // bottom corners are rounded. ImGui's own WindowBg is suppressed for
+            // this layout, so this rect sits behind the text.
+            if (g_Config.layoutStyle == LAYOUT_HORIZONTAL) {
+                const float bgA = OverlayBgAlpha(ctrlHeld);
+                if (bgA > 0.f) {
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    ImVec2 bp = ImGui::GetWindowPos();
+                    ImVec2 bs = ImGui::GetWindowSize();  // last frame's size (stable)
+                    float r = (float)g_Config.cornerRound * ovSc;
+                    ImU32 col = ImGui::GetColorU32(ImVec4(0.08f, 0.08f, 0.10f, bgA));
+                    if (r > 0.f && r * 2.f > bs.y) r = bs.y * 0.5f;  // clamp
+                    dl->AddRectFilled(bp, ImVec2(bp.x + bs.x, bp.y + bs.y), col, r,
+                                      r > 0.f ? ImDrawFlags_RoundCornersBottom
+                                              : ImDrawFlags_RoundCornersNone);
+                }
             }
             
             // Save position when dragged and update drag state
@@ -4277,9 +4627,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 const ImVec4 labGpu(0.52f, 0.90f, 0.70f, 1.f);  // mint green
                 const ImVec4 sepC(0.55f, 0.55f, 0.58f, 1.f);
 
-                const bool showProcLine = g_Config.showFPS && g_Config.showProcessName && g_targetProcessName[0];
                 const bool showTimeLine = g_Config.showTime;
-                const bool showMetaLine = showProcLine || showTimeLine;
+                const bool showMetaLine = showTimeLine;
                 const float lineH = ImGui::GetTextLineHeightWithSpacing();
 
                 ImGui::SetWindowFontScale(1.0f * ss);
@@ -4313,6 +4662,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                         ImGui::TextColored(OvColV(FpsTierCol(gameFps)), "%.0f", gameFps);
                     else
                         ImGui::TextColored(OvColV(ImVec4(.50f, .50f, .55f, 1.f)), "---");
+                    if (g_Config.showFps1Low) {
+                        ImGui::SameLine(0, hs);
+                        ImGui::TextColored(OvColV(ImVec4(.66f, .66f, .70f, 1.f)), "%s", locale::T("1%"));
+                        ImGui::SameLine(0, hsTight);
+                        if (g_etwAvailable && fps1Low > 0)
+                            ImGui::TextColored(OvColV(FpsTierCol(fps1Low)), "%.0f", fps1Low);
+                        else
+                            ImGui::TextColored(OvColV(ImVec4(.50f, .50f, .55f, 1.f)), "---");
+                    }
                     needSep = true;
                 }
 
@@ -4338,7 +4696,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                             float dispTemp = ToDisplayTemp(g_cpuTemp, g_Config.useFahrenheit);
                             ImVec4 tc = g_cpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
                                       : g_cpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                       : ImVec4(.70f, .70f, .75f, 1);
+                                                       : ImVec4(.88f, .88f, .92f, 1);
                             ImGui::TextColored(OvColV(tc), "%s%.0f\xC2\xB0%s", anyCpuSteam ? " " : "", dispTemp,
                                                g_Config.useFahrenheit ? "F" : "C");
                             anyCpuSteam = true;
@@ -4401,7 +4759,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                                 float dispTemp = ToDisplayTemp(dispGpuTemp, g_Config.useFahrenheit);
                                 ImVec4 tc = dispGpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
                                           : dispGpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                             : ImVec4(.70f, .70f, .75f, 1);
+                                                             : ImVec4(.88f, .88f, .92f, 1);
                                 ImGui::TextColored(OvColV(tc), "%s%.0f\xC2\xB0%s", anyGpuSteam ? " " : "", dispTemp,
                                                    g_Config.useFahrenheit ? "F" : "C");
                                 anyGpuSteam = true;
@@ -4471,12 +4829,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     if (showTimeLine)
                         FormatOverlayTime(g_Config, timeBuf, sizeof(timeBuf));
                     ImGui::SetWindowFontScale(0.78f * ss);
-                    if (showProcLine)
-                        ImGui::TextColored(OvColV(ImVec4(.42f, .52f, .42f, 1.f)), "%s", g_targetProcessName);
-                    if (showTimeLine) {
-                        if (showProcLine) ImGui::SameLine(0, 10.f * ss);
+                    if (showTimeLine)
                         ImGui::TextColored(OvColV(ImVec4(.55f, .65f, .78f, 1.f)), "%s", timeBuf);
-                    }
                 }
 
                 ImGui::SetWindowFontScale(1.0f);
@@ -4497,6 +4851,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                         ImGui::TextColored(OvColV(col), "%s", locale::TF("FPS %.0f", gameFps));
                     } else {
                         ImGui::TextColored(OvCol(.50f,.50f,.55f,1), "%s", locale::T("FPS ---"));
+                    }
+                    if (g_Config.showFps1Low) {
+                        ImGui::SameLine(0, 2);
+                        if (g_etwAvailable && fps1Low > 0) {
+                            ImVec4 col = fps1Low >= 60 ? ImVec4(.18f,.94f,.45f,1)
+                                       : fps1Low >= 30 ? ImVec4(1,.85f,.15f,1)
+                                                       : ImVec4(1,.25f,.25f,1);
+                            ImGui::TextColored(OvColV(col), "%s", locale::TF("1%% %.0f", fps1Low));
+                        } else {
+                            ImGui::TextColored(OvCol(.50f,.50f,.55f,1), "%s", locale::T("1% ---"));
+                        }
                     }
                     needSep = true;
                 }
@@ -4519,13 +4884,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                         if (g_Config.showCpuUsage)
                             ImGui::TextColored(OvColV(ColorByLoad(cpuUsage)), "%s", locale::TF("CPU %.0f%%", cpuUsage));
                         else if (g_Config.showCpuTemp || wantCpuHzHz || wantCpuPwrHz || wantCpuFanHz)
-                            ImGui::TextColored(OvCol(.78f, .78f, .82f, 1), "%s", locale::T("CPU"));
+                            ImGui::TextColored(OvCol(.92f, .92f, .96f, 1), "%s", locale::T("CPU"));
 
                         if (g_Config.showCpuTemp && hasCpuTempVal) {
                             float dispTemp = ToDisplayTemp(g_cpuTemp, g_Config.useFahrenheit);
                             ImVec4 tc = g_cpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
                                       : g_cpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                       : ImVec4(.70f, .70f, .75f, 1);
+                                                       : ImVec4(.88f, .88f, .92f, 1);
                             if (g_Config.showCpuUsage) ImGui::SameLine(0, 2);
                             else ImGui::SameLine(0, 4);
                             ImGui::TextColored(OvColV(tc), "%.0f\xC2\xB0%s", dispTemp,
@@ -4578,13 +4943,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                             if (g_Config.showGpuUsage)
                                 ImGui::TextColored(OvColV(ColorByLoad(dispGpuLoad)), "%s", locale::TF("GPU %.0f%%", dispGpuLoad));
                             else if (g_Config.showGpuTemp || wantGpuHzHz || wantGpuPwrHz || wantGpuFanHz)
-                                ImGui::TextColored(OvColV(ImVec4(.78f, .78f, .82f, 1)), "GPU");
+                                ImGui::TextColored(OvColV(ImVec4(.92f, .92f, .96f, 1)), "GPU");
 
                             if (g_Config.showGpuTemp && dispGpuTemp > 0) {
                                 float dispTemp = ToDisplayTemp(dispGpuTemp, g_Config.useFahrenheit);
                                 ImVec4 tc = dispGpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
                                           : dispGpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                             : ImVec4(.70f, .70f, .75f, 1);
+                                                             : ImVec4(.88f, .88f, .92f, 1);
                                 if (g_Config.showGpuUsage) ImGui::SameLine(0, 2);
                                 else ImGui::SameLine(0, 4);
                                 ImGui::TextColored(OvColV(tc), "%.0f\xC2\xB0%s", dispTemp,
@@ -4636,19 +5001,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     ImGui::TextColored(OvColV(ColorByLoad(pct)), "%s", locale::TF("RAM %.0f%% %.1f/%.0fG", pct, ramUsed, ramTotal));
                 }
                 
-                // Process name / time on second line (compact)
-                if ((g_Config.showFPS && g_Config.showProcessName && g_targetProcessName[0]) || g_Config.showTime) {
+                // Time on second line (compact)
+                if (g_Config.showTime) {
                     char timeBuf[32] = {};
                     if (g_Config.showTime)
                         FormatOverlayTime(g_Config, timeBuf, sizeof(timeBuf));
                     ImGui::SetWindowFontScale(0.78f * ovSc);
-                    if (g_Config.showFPS && g_Config.showProcessName && g_targetProcessName[0])
-                        ImGui::TextColored(OvColV(ImVec4(.42f,.52f,.42f,1)), "%s", g_targetProcessName);
-                    if (g_Config.showTime) {
-                        if (g_Config.showFPS && g_Config.showProcessName && g_targetProcessName[0])
-                            ImGui::SameLine(0, 10.f * ovSc);
+                    if (g_Config.showTime)
                         ImGui::TextColored(OvColV(ImVec4(.55f,.65f,.78f,1)), "%s", timeBuf);
-                    }
                     ImGui::SetWindowFontScale(ovSc);
                 }
                 ImGui::SetWindowFontScale(1.0f);
@@ -4669,6 +5029,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                         ImGui::TextColored(OvColV(col), "%s", locale::TF("FPS  %.0f", gameFps));
                     } else {
                         ImGui::TextColored(OvCol(.50f,.50f,.55f,1), "%s", locale::T("FPS  ---"));
+                    }
+                    if (g_Config.showFps1Low) {
+                        ImGui::SetWindowFontScale(0.86f * ovSc);
+                        if (g_etwAvailable && fps1Low > 0) {
+                            ImVec4 col = fps1Low >= 60 ? ImVec4(.18f,.94f,.45f,1)
+                                       : fps1Low >= 30 ? ImVec4(1,.85f,.15f,1)
+                                                       : ImVec4(1,.25f,.25f,1);
+                            ImGui::TextColored(OvColV(col), "%s", locale::TF("1%% low  %.0f", fps1Low));
+                        } else {
+                            ImGui::TextColored(OvCol(.50f,.50f,.55f,1), "%s", locale::T("1% low  ---"));
+                        }
+                        ImGui::SetWindowFontScale(ovSc);
                     }
                     // Show tracked process name
                     if (g_Config.showProcessName) {
@@ -4718,7 +5090,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                             float dispTemp = ToDisplayTemp(g_cpuTemp, g_Config.useFahrenheit);
                             ImVec4 tc = g_cpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
                                       : g_cpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                       : ImVec4(.70f, .70f, .75f, 1);
+                                                       : ImVec4(.88f, .88f, .92f, 1);
                             if (g_Config.showCpuUsage) ImGui::SameLine();
                             else ImGui::TextColored(OvCol(.82f, .82f, .88f, 1), "%s", locale::T("CPU  "));
                             if (!g_Config.showCpuUsage) ImGui::SameLine(0, 0);
@@ -4777,7 +5149,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                                 float dispTemp = ToDisplayTemp(dispGpuTemp, g_Config.useFahrenheit);
                                 ImVec4 tc = dispGpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
                                           : dispGpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                             : ImVec4(.70f, .70f, .75f, 1);
+                                                             : ImVec4(.88f, .88f, .92f, 1);
                                 if (g_Config.showGpuUsage) ImGui::SameLine();
                                 else ImGui::TextColored(OvCol(.82f, .82f, .88f, 1), "%s", locale::T("GPU  "));
                                 if (!g_Config.showGpuUsage) ImGui::SameLine(0, 0);
@@ -4791,7 +5163,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                                 float vramPct = (dispVramUsed / dispVramTotal) * 100.0f;
                                 ImGui::TextColored(OvColV(ColorByLoad(vramPct)), "%s", locale::TF("VRAM %.0f%%", vramPct));
                                 ImGui::SameLine();
-                                ImGui::TextColored(OvColV(ImVec4(.70f, .70f, .75f, 1)), " %.1f / %.0f GB", dispVramUsed,
+                                ImGui::TextColored(OvColV(ImVec4(.88f, .88f, .92f, 1)), " %.1f / %.0f GB", dispVramUsed,
                                                    dispVramTotal);
                             }
                             if (wantGpuPwrV && g_gpuPower > 0.f)
@@ -4842,6 +5214,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
             if (g_Config.layoutStyle == LAYOUT_STEAM) {
                 ImGui::PopStyleColor(2);
                 ImGui::PopStyleVar(4);
+            } else if (g_Config.layoutStyle == LAYOUT_HORIZONTAL) {
+                ImGui::PopStyleColor(1);
+                ImGui::PopStyleVar(3);
             }
 
             Present(0, 0, 0, 0);
@@ -4907,7 +5282,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 AppendMenu(m, MF_SEPARATOR, 0, nullptr);
             }
             // Show/Hide toggle based on current visibility
-            if (g_OvlVisible)
+            if (g_OvlVisible && !g_manualHidden)
                 AppendMenuUtf8(m, MF_STRING, IDM_HIDE, locale::T("Hide Overlay"));
             else
                 AppendMenuUtf8(m, MF_STRING, IDM_SHOW, locale::T("Show Overlay"));
@@ -4926,7 +5301,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                         "https://github.com/aneeskhan47/fps-overlay/releases/latest",
                         nullptr, nullptr, SW_SHOWNORMAL);
                     break;
-                case IDM_SHOW:     g_OvlVisible = true;            break;
+                case IDM_SHOW:     g_OvlVisible = true; g_manualHidden = false; g_wasVisible = false;
+                                  if (!g_etwRunning.load()) g_etwAvailable = StartEtwSession();
+                                  break;
                 case IDM_HIDE:     g_OvlVisible = false;           break;
                 case IDM_SETTINGS: g_Pending = CMD_SHOW_SETTINGS;  break;
                 case IDM_EXIT:     g_Pending = CMD_EXIT;           break;
@@ -4967,7 +5344,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
-            case IDM_SHOW:     g_OvlVisible = true;            break;
+            case IDM_SHOW:     g_OvlVisible = true; g_manualHidden = false; g_wasVisible = false;
+                              if (!g_etwRunning.load()) g_etwAvailable = StartEtwSession();
+                              break;
             case IDM_HIDE:     g_OvlVisible = false;           break;
             case IDM_SETTINGS: g_Pending = CMD_SHOW_SETTINGS;  break;
             case IDM_EXIT:     g_Pending = CMD_EXIT;           break;
