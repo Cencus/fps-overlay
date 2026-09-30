@@ -67,10 +67,16 @@ namespace RTLScript
 			arabicChar == Arabic::ALPHABET_ALL_LETTERS[Arabic::AlefMaksura].Unicode;
 	}
 
+	// Returns a pointer to a thread_local slot holding the found index, or
+	// nullptr if not found. The slot is stable (not a dangling local) so the
+	// immediate caller may deref it safely. (C4172 was returning &<local>.)
 	size_t* FindArCharIndex(const UChar& arabicChar) {
+		thread_local size_t s_idx = 0;
 		for (size_t i = 0; i < Arabic::ALPHABET_ALL_LETTERS.size(); i++)
-			if (MatchesLetterAnyForm(arabicChar, Arabic::ALPHABET_ALL_LETTERS[i]))
-				return &i;
+			if (MatchesLetterAnyForm(arabicChar, Arabic::ALPHABET_ALL_LETTERS[i])) {
+				s_idx = i;
+				return &s_idx;
+			}
 
 		return nullptr;
 	}
@@ -157,19 +163,25 @@ namespace RTLScript
 		if (element == 0)
 			return nullptr;
 
+		thread_local size_t s_out = 0;
 		size_t outElement = element - 1;
 
-		if (!CheckForAnyArabicDiacritic(text[outElement]))
-			return &outElement;
+		if (!CheckForAnyArabicDiacritic(text[outElement])) {
+			s_out = outElement;
+			return &s_out;
+		}
 
 		return GetPreviousCharElementIgnoringDiacritic(text, outElement);
 	}
 
 	size_t* GetNextCharElementIgnoringDiacritic(const UString& text, const size_t& element) {
+		thread_local size_t s_out = 0;
 		size_t outElement = element + 1;
 		if (outElement <= text.size() - 1) {
-			if (!CheckForAnyArabicDiacritic(text[outElement]))
-				return &outElement;
+			if (!CheckForAnyArabicDiacritic(text[outElement])) {
+				s_out = outElement;
+				return &s_out;
+			}
 
 			return GetNextCharElementIgnoringDiacritic(text, outElement);
 		}

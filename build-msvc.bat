@@ -29,6 +29,16 @@ echo.
 echo Building FPS Overlay (Release x64)...
 echo.
 
+REM If a previous overlay.exe is still running, the link step fails with LNK1104.
+REM Try to stop it first (admin overlay runs elevated, so taskkill may need /F).
+tasklist /FI "IMAGENAME eq overlay.exe" 2>nul | findstr /I "overlay.exe" >nul
+if %ERRORLEVEL% EQU 0 (
+    echo A running overlay.exe was detected — stopping it before linking...
+    taskkill /F /IM overlay.exe >nul 2>&1
+    REM Give the OS a moment to release the file handle
+    timeout /t 1 /nobreak >nul
+)
+
 if not exist "build\overlay" mkdir "build\overlay"
 
 REM Build using MSBuild

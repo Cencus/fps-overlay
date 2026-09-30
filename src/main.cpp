@@ -183,7 +183,7 @@ struct OverlayConfig {
     float customX = -1.0f;    // custom position (-1 = use corner preset)
     float customY = -1.0f;
     int  edgeMargin = 16;     // px gap from screen edge (vertical/horizontal presets)
-    int  cornerRound = 8;    // bottom-corner radius (px) for horizontal compact bg
+    int  cornerRound = 14;   // bottom-corner radius (px) for horizontal compact bg
     int  selectedGpu = 0;     // selected GPU index (0 = first GPU)
     int  selectedDisk = 0;    // selected disk index (0 = first disk)
     bool showDiskTemp = false; // disk temperature (LHWM storage)
@@ -460,7 +460,7 @@ static void LoadConfig(OverlayConfig& cfg)
     cfg.customX       = ReadIniFloat("Layout", "customX", -1.0f);
     cfg.customY       = ReadIniFloat("Layout", "customY", -1.0f);
     cfg.edgeMargin    = ReadIniInt("Layout", "edgeMargin", 16);
-    cfg.cornerRound   = ReadIniInt("Layout", "cornerRound", 8);
+    cfg.cornerRound   = ReadIniInt("Layout", "cornerRound", 14);
     {
         int sc = ReadIniInt("Layout", "overlayScale", -1);
         if (sc < 0)
@@ -672,7 +672,134 @@ static float OverlayBgAlpha(bool ctrlHeld)
     return ctrlHeld ? (a < 0.55f ? 0.55f : a) : a;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Horizontal HUD bar — mirrors game_fps_hud_top_center.html
+//   .hud  height:38px; padding:0 6px; background:rgba(18,19,22,.78);
+//         border:0.5px solid rgba(255,255,255,.14); border-top:none;
+//         border-radius:0 0 14px 14px
+//   .seg  padding:0 14px; gap:6px; align-items:baseline; every segment but the
+//         first carries a 0.5x16px hairline on its left edge
+//   .lb 11px rgba(255,255,255,.5) / .v 14px 500 #fff / .t 13px / .fps 20px 500
+// ═══════════════════════════════════════════════════════════════════════════
+static constexpr float kHudBarH     = 38.f;   // .hud height
+static constexpr float kHudBarPadX  = 6.f;    // .hud padding: 0 6px
+static constexpr float kHudSegPadX  = 14.f;   // .seg padding: 0 14px
+static constexpr float kHudSegGap   = 6.f;    // .seg gap: 6px
+static constexpr float kHudSepH     = 16.f;   // separator hairline height
+static constexpr float kHudFsLabel  = 11.f;   // .lb
+static constexpr float kHudFsValue  = 14.f;   // .v
+static constexpr float kHudFsTemp   = 13.f;   // .t
+static constexpr float kHudFsFps    = 20.f;   // .fps
+static constexpr float kHudTracking = 0.3f;   // .lb letter-spacing
+static constexpr int   kHudStrCap   = 64;
+
+static const ImVec4 kHudLabelCol (1.f, 1.f, 1.f, 0.50f);            // rgba(255,255,255,.5)
+static const ImVec4 kHudValueCol (1.f, 1.f, 1.f, 1.00f);            // #fff
+static const ImVec4 kHudOkCol    (0.3647f, 0.7922f, 0.6471f, 1.f);  // .ok   #5DCAA5
+static const ImVec4 kHudWarnCol  (0.9373f, 0.6235f, 0.1529f, 1.f);  // .warn #EF9F27
+static const ImVec4 kHudHotCol   (0.9412f, 0.5843f, 0.5843f, 1.f);  // .hot  #F09595
+static const ImVec4 kHudBgCol    (0.0706f, 0.0745f, 0.0863f, 1.f);  // rgba(18,19,22)
+static const ImVec4 kHudBorderCol(1.f, 1.f, 1.f, 0.14f);            // border
+static const ImVec4 kHudSepCol   (1.f, 1.f, 1.f, 0.16f);            // separator
+
+// Design thresholds: <70° green, 70–80° amber, >80° red (always raw Celsius).
+static ImVec4 HudTempCol(float celsius, float warnC, float hotC)
+{
+    if (celsius > hotC)   return kHudHotCol;
+    if (celsius >= warnC) return kHudWarnCol;
+    return kHudOkCol;
+}
+
+static ImVec4 HudFpsCol(float fps)
+{
+    if (fps >= 60.f) return kHudOkCol;
+    if (fps >= 30.f) return kHudWarnCol;
+    return kHudHotCol;
+}
+
+// Scratch string for building one label/value; callers copy it straight into a
+// HudItem, so the rotating pool only has to survive a single call.
+static const char* HudStr(const char* fmt, ...)
+{
+    static char buf[8][kHudStrCap];
+    static int  idx = 0;
+    char* d = buf[idx++ & 7];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(d, sizeof(buf[0]), fmt, ap);
+    va_end(ap);
+    return d;
+}
+
+// Every digit gets the same advance (CSS font-variant-numeric: tabular-nums), so a
+// changing value never shifts the rest of the row. ImGui has no OpenType feature
+// support, so digits are laid out into equal-width cells instead.
+static float HudDigitCell(ImFontBaked* baked)
+{
+    float cell = 0.f;
+    for (ImWchar c = '0'; c <= '9'; ++c)
+        cell = ImMax(cell, baked->GetCharAdvance(c));
+    return cell;
+}
+
+// Draw (dl != nullptr) or measure (dl == nullptr) one run of UTF-8 text glyph by
+// glyph, optionally adding `tracking` px between glyphs (CSS letter-spacing) and
+// giving digits equal advances. Returns the run width.
+static float HudTextRun(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col,
+                        const char* text, float tracking, bool tabular)
+{
+    if (!font || !text || !text[0])
+        return 0.f;
+
+    ImFontBaked* baked = font->GetFontBaked(size);
+    const float  cell  = tabular ? HudDigitCell(baked) : 0.f;
+
+    float x = 0.f;
+    for (const char* p = text; *p; ) {
+        unsigned int cp = 0;
+        const int n = ImTextCharFromUtf8(&cp, p, nullptr);
+        if (n <= 0) break;                      // malformed byte — stop rather than spin
+        p += n;
+        if (cp == 0 || cp == '\n')
+            continue;
+        const ImWchar wc  = (ImWchar)cp;
+        const bool    dig = tabular && cp >= '0' && cp <= '9';
+        const float   adv = baked->GetCharAdvance(wc);
+        if (dl)
+            font->RenderChar(dl, size,
+                             ImVec2(pos.x + x + (dig ? (cell - adv) * 0.5f : 0.f), pos.y),
+                             col, wc);
+        x += dig ? cell : adv;
+        if (*p) x += tracking;                  // no trailing tracking
+    }
+    return x;
+}
+
+// One run of text (or a sparkline widget) inside a bar segment.
+struct HudItem {
+    ImFont*      font    = nullptr;
+    float        size    = kHudFsValue;
+    char         text[kHudStrCap] = {};
+    ImVec4       col     = kHudValueCol;
+    bool         tabular = false;
+    bool         tracked = false;
+    const float* hist    = nullptr;      // sparkline when non-null
+    int          histN   = 0;
+    ImVec2       sparkInner = ImVec2(0.f, 0.f);
+    float        w = 0.f, ascent = 0.f, descent = 0.f;   // measured
+};
+
+struct HudSeg {
+    std::vector<HudItem> items;
+    float w = 0.f;
+};
+
 static bool g_fontsNeedReload = false;
+
+// The bar's values ask for font-weight:500. ImGui has no variable-weight support,
+// so the regular face is paired with a semibold companion for those runs.
+static ImFont* g_fontRegular  = nullptr;
+static ImFont* g_fontSemibold = nullptr;
 
 static void LoadAppFonts()
 {
@@ -766,8 +893,27 @@ static void LoadAppFonts()
     if (!font) {
         ImFontConfig fc;
         fc.SizePixels = 16;
-        io.Fonts->AddFontDefault(&fc);
+        font = io.Fonts->AddFontDefault(&fc);
     }
+
+    // Semibold companion for the HUD bar's values/FPS. Only the glyphs actually
+    // drawn get rasterized (dynamic atlas), so this stays cheap.
+    ImFont* semibold = nullptr;
+    if (wantCjkZh)
+        semibold = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\msyhbd.ttc", 17.0f, nullptr,
+                                                s_imguiGlyphRanges.Data);
+    else if (wantCjkJa)
+        semibold = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\meiryob.ttc", 17.0f, nullptr,
+                                                s_imguiGlyphRanges.Data);
+    else if (wantCjkKo)
+        semibold = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\malgunbd.ttf", 17.0f, nullptr,
+                                                s_imguiGlyphRanges.Data);
+    else
+        semibold = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\seguisb.ttf", 17.0f, nullptr,
+                                                s_imguiGlyphRanges.Data);
+
+    g_fontRegular  = font;
+    g_fontSemibold = semibold ? semibold : font;
 }
 
 static void ApplyLanguage(const char* lang)
@@ -4585,7 +4731,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
 
             // Position: use custom if set, otherwise use corner preset
             // IMPORTANT: Don't set position during interaction mode - let ImGui handle dragging
-            float margin = (g_Config.layoutStyle == LAYOUT_STEAM) ? 0.f : (float)g_Config.edgeMargin;
+            // The horizontal bar hangs off the screen edge (square top corners, rounded
+            // bottom), so a top-anchored preset sits flush against it — no edge margin.
+            const bool hudTopAnchored =
+                (g_Config.position == POS_TOP_LEFT ||
+                 g_Config.position == POS_TOP_CENTER ||
+                 g_Config.position == POS_TOP_RIGHT);
+            float margin = (g_Config.layoutStyle == LAYOUT_STEAM ||
+                            (g_Config.layoutStyle == LAYOUT_HORIZONTAL && hudTopAnchored))
+                               ? 0.f
+                               : (float)g_Config.edgeMargin;
             RECT work{};
             SystemParametersInfo(SPI_GETWORKAREA, 0, &work, 0);
             const float wx = (float)work.left;
@@ -4657,6 +4812,188 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 wf |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs;
             }
 
+            // ── Horizontal bar: assemble the segments before Begin so the window can
+            //    be sized to the exact bar rect (no one-frame clip while it settles) ──
+            static std::vector<HudSeg> s_hudSegs;
+            float hudBarW = 1.f, hudBarH = 1.f;
+            const float hudPadX   = kHudSegPadX * ovSc;
+            const float hudGap    = kHudSegGap  * ovSc;
+            const float hudBarPad = kHudBarPadX * ovSc;
+            const float hudTrack  = kHudTracking * ovSc;
+            const float hudLineT  = ImMax(1.f, ovSc) * 0.5f;   // 0.5px hairlines
+
+            if (g_Config.layoutStyle == LAYOUT_HORIZONTAL) {
+                hudBarH = kHudBarH * ovSc;
+                s_hudSegs.clear();
+
+                ImFont* fReg  = g_fontRegular  ? g_fontRegular  : ImGui::GetFont();
+                ImFont* fSemi = g_fontSemibold ? g_fontSemibold : fReg;
+
+                auto addText = [&](HudSeg& s, ImFont* f, float px, const ImVec4& col,
+                                   bool tabular, bool tracked, const char* txt) {
+                    HudItem it;
+                    it.font    = f;
+                    it.size    = px * ovSc;
+                    it.col     = OvColV(col);
+                    it.tabular = tabular;
+                    it.tracked = tracked;
+                    snprintf(it.text, sizeof(it.text), "%s", txt ? txt : "");
+                    s.items.push_back(it);
+                };
+                auto addSpark = [&](HudSeg& s, const float* hist, int n, ImVec2 inner) {
+                    HudItem it;
+                    it.hist       = hist;
+                    it.histN      = n;
+                    it.sparkInner = inner;
+                    s.items.push_back(it);
+                };
+
+                // FPS — the only 20px run; the one number meant to read at a glance.
+                if (g_Config.showFPS) {
+                    HudSeg s;
+                    addText(s, fReg, kHudFsLabel, kHudLabelCol, false, true, locale::T("FPS"));
+                    if (g_etwAvailable && gameFps > 0)
+                        addText(s, fSemi, kHudFsFps, HudFpsCol(gameFps), true, false,
+                                HudStr("%.0f", gameFps));
+                    else
+                        addText(s, fSemi, kHudFsFps, kHudLabelCol, false, false, locale::T("---"));
+                    if (g_Config.showFps1Low) {
+                        addText(s, fReg, kHudFsLabel, kHudLabelCol, false, true, locale::T("1%"));
+                        if (g_etwAvailable && fps1Low > 0)
+                            addText(s, fSemi, kHudFsValue, HudFpsCol(fps1Low), true, false,
+                                    HudStr("%.0f", fps1Low));
+                        else
+                            addText(s, fSemi, kHudFsValue, kHudLabelCol, false, false, locale::T("---"));
+                    }
+                    s_hudSegs.push_back(std::move(s));
+                }
+
+                // CPU
+                {
+                    const bool wantHz  = g_Config.showCpuFreq && g_Config.cpuFreqPath[0] && g_lhwmAvailable;
+                    const bool wantPwr = g_Config.showCpuPower && !g_lhwmCpuPowerPath.empty() && g_lhwmAvailable;
+                    const bool wantFan = g_Config.showCpuFan && !g_lhwmCpuFanPath.empty() && g_lhwmAvailable;
+                    if (g_Config.showCpuUsage || g_Config.showCpuTemp || wantHz || wantPwr || wantFan) {
+                        HudSeg s;
+                        addText(s, fReg, kHudFsLabel, kHudLabelCol, false, true, locale::T("CPU"));
+                        if (g_Config.showCpuUsage)
+                            addText(s, fSemi, kHudFsValue, kHudValueCol, true, false,
+                                    HudStr("%.0f%%", cpuUsage));
+                        if (g_Config.showCpuTemp && g_cpuTempAvailable && g_cpuTemp > 0)
+                            addText(s, fReg, kHudFsTemp, HudTempCol(g_cpuTemp, 70.f, 80.f), true, false,
+                                    HudStr("%.0f\xC2\xB0%s", ToDisplayTemp(g_cpuTemp, g_Config.useFahrenheit),
+                                           g_Config.useFahrenheit ? "F" : "C"));
+                        else if (g_Config.showCpuTemp && !g_Config.showCpuUsage)
+                            addText(s, fReg, kHudFsTemp, kHudLabelCol, false, false, locale::T("---"));
+                        if (wantPwr && g_cpuPower > 0.f)
+                            addText(s, fReg, kHudFsTemp, kHudValueCol, true, false,
+                                    HudStr("%.0fW", g_cpuPower));
+                        if (wantFan)
+                            addText(s, fReg, kHudFsTemp, kHudValueCol, true, false,
+                                    HudStr("%.0frpm", g_cpuFanRpm));
+                        if (wantHz)
+                            addSpark(s, g_cpuSpark, g_cpuSparkN, ImVec2(52.f * ovSc, 12.f * ovSc));
+                        s_hudSegs.push_back(std::move(s));
+                    }
+                }
+
+                // GPU
+                {
+                    const bool wantHz  = g_Config.showGpuCoreFreq && g_Config.gpuCoreFreqPath[0] && g_lhwmAvailable;
+                    const bool wantPwr = g_Config.showGpuPower && !g_lhwmGpuPowerPath.empty() && g_lhwmAvailable;
+                    const bool wantFan = g_Config.showGpuFan && !g_lhwmGpuFanPath.empty() && g_lhwmAvailable;
+                    if (g_Config.showGpuUsage || g_Config.showGpuTemp || wantHz || wantPwr || wantFan) {
+                        HudSeg s;
+                        addText(s, fReg, kHudFsLabel, kHudLabelCol, false, true, locale::T("GPU"));
+                        if (g_lhwmAvailable && g_gpuCount > 0) {
+                            if (g_Config.showGpuUsage)
+                                addText(s, fSemi, kHudFsValue, kHudValueCol, true, false,
+                                        HudStr("%.0f%%", g_gpuUsage));
+                            if (g_Config.showGpuTemp && g_gpuTemp > 0)
+                                addText(s, fReg, kHudFsTemp, HudTempCol(g_gpuTemp, 70.f, 80.f), true, false,
+                                        HudStr("%.0f\xC2\xB0%s", ToDisplayTemp(g_gpuTemp, g_Config.useFahrenheit),
+                                               g_Config.useFahrenheit ? "F" : "C"));
+                            else if (g_Config.showGpuTemp && !g_Config.showGpuUsage)
+                                addText(s, fReg, kHudFsTemp, kHudLabelCol, false, false, locale::T("---"));
+                            if (wantPwr && g_gpuPower > 0.f)
+                                addText(s, fReg, kHudFsTemp, kHudValueCol, true, false,
+                                        HudStr("%.0fW", g_gpuPower));
+                            if (wantFan)
+                                addText(s, fReg, kHudFsTemp, kHudValueCol, true, false,
+                                        HudStr("%.0frpm", g_gpuFanRpm));
+                            if (wantHz)
+                                addSpark(s, g_gpuSpark, g_gpuSparkN, ImVec2(52.f * ovSc, 12.f * ovSc));
+                        } else {
+                            addText(s, fReg, kHudFsValue, kHudLabelCol, false, false, locale::T("N/A"));
+                        }
+                        s_hudSegs.push_back(std::move(s));
+                    }
+                }
+
+                // VRAM — the used/total detail rides along as a muted .t run.
+                if (g_Config.showVRAM && g_vramTotal > 0.f) {
+                    HudSeg s;
+                    addText(s, fReg, kHudFsLabel, kHudLabelCol, false, true, locale::T("VRAM"));
+                    addText(s, fSemi, kHudFsValue, kHudValueCol, true, false,
+                            HudStr("%.0f%%", (g_vramUsed / g_vramTotal) * 100.f));
+                    addText(s, fReg, kHudFsTemp, kHudLabelCol, true, false,
+                            HudStr("%.1f/%.0fG", g_vramUsed, g_vramTotal));
+                    s_hudSegs.push_back(std::move(s));
+                }
+
+                if (g_Config.showRAM) {
+                    HudSeg s;
+                    const float pct = (ramUsed / ramTotal) * 100.f;
+                    addText(s, fReg, kHudFsLabel, kHudLabelCol, false, true, locale::T("RAM"));
+                    // Occupancy normally stays white; only RAM close to full is flagged.
+                    addText(s, fSemi, kHudFsValue, pct > 90.f ? kHudHotCol : kHudValueCol, true, false,
+                            HudStr("%.0f%%", pct));
+                    addText(s, fReg, kHudFsTemp, kHudLabelCol, true, false,
+                            HudStr("%.1f/%.0fG", ramUsed, ramTotal));
+                    s_hudSegs.push_back(std::move(s));
+                }
+
+                // Disk — no percentage, so the reading itself takes the value role.
+                if (g_Config.showDiskTemp && g_lhwmAvailable && g_diskCount > 0 && g_diskTemp > 0) {
+                    HudSeg s;
+                    addText(s, fReg, kHudFsLabel, kHudLabelCol, false, true, locale::T("SSD"));
+                    addText(s, fSemi, kHudFsValue, HudTempCol(g_diskTemp, 50.f, 65.f), true, false,
+                            HudStr("%.0f\xC2\xB0%s", ToDisplayTemp(g_diskTemp, g_Config.useFahrenheit),
+                                   g_Config.useFahrenheit ? "F" : "C"));
+                    s_hudSegs.push_back(std::move(s));
+                }
+
+                if (g_Config.showTime) {
+                    char timeBuf[32] = {};
+                    FormatOverlayTime(g_Config, timeBuf, sizeof(timeBuf));
+                    HudSeg s;
+                    addText(s, fReg, kHudFsTemp, ImVec4(.62f, .72f, .86f, 1.f), true, false, timeBuf);
+                    s_hudSegs.push_back(std::move(s));
+                }
+
+                // ── measure ──
+                for (HudSeg& s : s_hudSegs) {
+                    s.w = 0.f;
+                    for (size_t i = 0; i < s.items.size(); ++i) {
+                        HudItem& it = s.items[i];
+                        if (i) s.w += hudGap;
+                        if (it.hist) {
+                            it.w = it.sparkInner.x + 8.f * ovSc;      // FramePadding.x * 2
+                        } else {
+                            ImFontBaked* baked = it.font->GetFontBaked(it.size);
+                            it.ascent  = baked->Ascent;
+                            it.descent = baked->Descent;              // negative (stb VMetrics)
+                            it.w = HudTextRun(nullptr, it.font, it.size, ImVec2(0.f, 0.f), 0,
+                                              it.text, it.tracked ? hudTrack : 0.f, it.tabular);
+                        }
+                    }
+                }
+                hudBarW = hudBarPad * 2.f;
+                for (const HudSeg& s : s_hudSegs)
+                    hudBarW += hudPadX * 2.f + s.w;
+                if (hudBarW < 1.f) hudBarW = 1.f;
+            }
+
             if (g_Config.layoutStyle == LAYOUT_STEAM) {
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.f * ovSc, 6.f * ovSc));
                 ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.f * ovSc, 2.f * ovSc));
@@ -4666,15 +5003,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.f, 0.f, 0.f, steamBgA));
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.22f, 0.22f, 0.24f, 0.f));
             } else if (g_Config.layoutStyle == LAYOUT_HORIZONTAL) {
-                // Frameless bar: no border, no rounding, tight padding. We suppress
-                // ImGui's own background and draw a custom rounded rect below so the
-                // top corners stay square (flush to the screen edge) while only the
-                // bottom corners are rounded.
+                // The bar is drawn by hand, so ImGui's own chrome is suppressed
+                // entirely and the window is pinned to the exact bar rect: top
+                // corners square (flush to the screen edge), bottom two rounded.
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.f);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.f * ovSc, 4.f * ovSc));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.f, 0.f));
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.f, 0.f, 0.f, 0.f));
                 ImGui::SetNextWindowBgAlpha(0.f);  // drawn manually after Begin
+                ImGui::SetNextWindowSize(ImVec2(hudBarW, hudBarH), ImGuiCond_Always);
+                wf &= ~ImGuiWindowFlags_AlwaysAutoResize;
             }
 
             ImGui::Begin("##ovl", nullptr, wf);
@@ -4689,25 +5027,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 g_overlayBounds.bottom = (LONG)(wPos.y + wSize.y);
             }
 
-            // ── Custom rounded background for the horizontal bar ──
-            // Top corners stay square (flush to the screen edge); only the
-            // bottom corners are rounded. ImGui's own WindowBg is suppressed for
-            // this layout, so this rect sits behind the text.
-            if (g_Config.layoutStyle == LAYOUT_HORIZONTAL) {
-                const float bgA = OverlayBgAlpha(ctrlHeld);
-                if (bgA > 0.f) {
-                    ImDrawList* dl = ImGui::GetWindowDrawList();
-                    ImVec2 bp = ImGui::GetWindowPos();
-                    ImVec2 bs = ImGui::GetWindowSize();  // last frame's size (stable)
-                    float r = (float)g_Config.cornerRound * ovSc;
-                    ImU32 col = ImGui::GetColorU32(ImVec4(0.08f, 0.08f, 0.10f, bgA));
-                    if (r > 0.f && r * 2.f > bs.y) r = bs.y * 0.5f;  // clamp
-                    dl->AddRectFilled(bp, ImVec2(bp.x + bs.x, bp.y + bs.y), col, r,
-                                      r > 0.f ? ImDrawFlags_RoundCornersBottom
-                                              : ImDrawFlags_RoundCornersNone);
-                }
-            }
-            
             // Save position when dragged and update drag state
             if (ctrlHeld) {
                 ImVec2 winPos = ImGui::GetWindowPos();
@@ -4965,192 +5284,101 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 ImGui::SetWindowFontScale(1.0f);
             }
             // ═══════════════════════════════════════════════════════════
-            // HORIZONTAL COMPACT VIEW
+            // HORIZONTAL COMPACT VIEW — a single bar hung from the screen edge
             // ═══════════════════════════════════════════════════════════
             else if (g_Config.layoutStyle == LAYOUT_HORIZONTAL) {
-                ImGui::SetWindowFontScale(ovSc);
-                bool needSep = false;
-                
-                // FPS
-                if (g_Config.showFPS) {
-                    if (g_etwAvailable && gameFps > 0) {
-                        ImVec4 col = gameFps >= 60 ? ImVec4(.18f,.94f,.45f,1)
-                                   : gameFps >= 30 ? ImVec4(1,.85f,.15f,1)
-                                                   : ImVec4(1,.25f,.25f,1);
-                        ImGui::TextColored(OvColV(col), "%s", locale::TF("FPS %.0f", gameFps));
-                    } else {
-                        ImGui::TextColored(OvCol(.50f,.50f,.55f,1), "%s", locale::T("FPS ---"));
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+
+                // Reserve the bar rect: a drag target while repositioning, else a
+                // plain spacer so the window still measures the full bar.
+                if (ctrlHeld) {
+                    ImGui::InvisibleButton("##hudDrag", ImVec2(hudBarW, hudBarH));
+                    ImGuiWindow* wdrag = ImGui::GetCurrentWindow();
+                    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0))
+                        ImGui::StartMouseMovingWindow(wdrag);
+                } else {
+                    ImGui::Dummy(ImVec2(hudBarW, hudBarH));
+                }
+
+                const ImVec2 wp  = ImGui::GetWindowPos();
+                const float  bgA = OverlayBgAlpha(ctrlHeld);
+                const float  rnd = ImMin((float)g_Config.cornerRound * ovSc, hudBarH * 0.5f);
+
+                if (!s_hudSegs.empty() && bgA > 0.f) {
+                    const ImVec2 p0 = wp;
+                    const ImVec2 p1 = ImVec2(wp.x + hudBarW, wp.y + hudBarH);
+                    const ImU32  bc = ImGui::GetColorU32(kHudBorderCol);
+
+                    dl->AddRectFilled(p0, p1,
+                                      ImGui::GetColorU32(ImVec4(kHudBgCol.x, kHudBgCol.y,
+                                                                kHudBgCol.z, bgA)),
+                                      rnd, ImDrawFlags_RoundCornersBottom);
+
+                    // Border with the top edge omitted (border-top:none), so the bar
+                    // reads as hung from the screen edge rather than floating.
+                    dl->AddLine(ImVec2(p0.x, p0.y), ImVec2(p0.x, p1.y - rnd), bc, hudLineT);
+                    dl->AddLine(ImVec2(p1.x, p0.y), ImVec2(p1.x, p1.y - rnd), bc, hudLineT);
+                    dl->AddLine(ImVec2(p0.x + rnd, p1.y), ImVec2(p1.x - rnd, p1.y), bc, hudLineT);
+                    dl->PathArcTo(ImVec2(p0.x + rnd, p1.y - rnd), rnd, IM_PI, IM_PI * 0.5f, 16);
+                    dl->PathStroke(bc, 0, hudLineT);
+                    dl->PathArcTo(ImVec2(p1.x - rnd, p1.y - rnd), rnd, IM_PI * 0.5f, 0.f, 16);
+                    dl->PathStroke(bc, 0, hudLineT);
+                }
+
+                const ImU32 sepU32  = ImGui::GetColorU32(kHudSepCol);
+                const float centerY = wp.y + hudBarH * 0.5f;
+                float penX = wp.x + hudBarPad;
+
+                for (size_t si = 0; si < s_hudSegs.size(); ++si) {
+                    const HudSeg& s = s_hudSegs[si];
+
+                    // .seg + .seg::before — a 0.5px hairline on all but the first.
+                    if (si && bgA > 0.f) {
+                        const float sx = ImFloor(penX) + 0.5f;
+                        dl->AddLine(ImVec2(sx, centerY - kHudSepH * ovSc * 0.5f),
+                                    ImVec2(sx, centerY + kHudSepH * ovSc * 0.5f), sepU32, hudLineT);
                     }
-                    if (g_Config.showFps1Low) {
-                        ImGui::SameLine(0, 2);
-                        if (g_etwAvailable && fps1Low > 0) {
-                            ImVec4 col = fps1Low >= 60 ? ImVec4(.18f,.94f,.45f,1)
-                                       : fps1Low >= 30 ? ImVec4(1,.85f,.15f,1)
-                                                       : ImVec4(1,.25f,.25f,1);
-                            ImGui::TextColored(OvColV(col), "%s", locale::TF("1%% %.0f", fps1Low));
+                    penX += hudPadX;
+
+                    // CSS align-items:baseline, inside a segment that .hud centres:
+                    // the runs share a baseline, and it is the segment's
+                    // ascent..descent box — not its tallest glyph — that gets centred
+                    // in the 38px bar. That is why the 20px FPS baseline sits a little
+                    // lower than the 14px values beside it.
+                    float asc = 0.f, desc = 0.f;
+                    for (const HudItem& it : s.items) {
+                        if (it.hist) continue;
+                        asc  = ImMax(asc, it.ascent);
+                        desc = ImMin(desc, it.descent);   // descent is negative
+                    }
+                    const float baseY = wp.y + (hudBarH - (asc - desc)) * 0.5f + asc;
+
+                    for (size_t ii = 0; ii < s.items.size(); ++ii) {
+                        const HudItem& it = s.items[ii];
+                        if (ii) penX += hudGap;
+
+                        if (it.hist) {
+                            const float fh = it.sparkInner.y + 4.f * ovSc;  // FramePadding.y * 2
+                            ImGui::PushID((int)(si * 64 + ii));
+                            ImGui::SetCursorPos(ImVec2(penX - wp.x, hudBarH * 0.5f - fh * 0.5f));
+                            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                                                ImVec2(4.f * ovSc, 2.f * ovSc));
+                            ImGui::PushStyleColor(ImGuiCol_PlotLines, kHudOkCol);
+                            ImGui::PlotLines("##spark", it.hist, it.histN, 0, nullptr,
+                                             FLT_MAX, FLT_MAX, it.sparkInner);
+                            ImGui::PopStyleColor();
+                            ImGui::PopStyleVar();
+                            ImGui::PopID();
                         } else {
-                            ImGui::TextColored(OvCol(.50f,.50f,.55f,1), "%s", locale::T("1% ---"));
+                            HudTextRun(dl, it.font, it.size, ImVec2(penX, baseY - it.ascent),
+                                       ImGui::GetColorU32(it.col), it.text,
+                                       it.tracked ? hudTrack : 0.f, it.tabular);
                         }
+                        penX += it.w;
                     }
-                    needSep = true;
+                    penX += hudPadX;
                 }
 
-                // CPU
-                {
-                    const bool wantCpuHzHz =
-                        g_Config.showCpuFreq && g_Config.cpuFreqPath[0] && g_lhwmAvailable;
-                    const bool wantCpuPwrHz =
-                        g_Config.showCpuPower && !g_lhwmCpuPowerPath.empty() && g_lhwmAvailable;
-                    const bool wantCpuFanHz =
-                        g_Config.showCpuFan && !g_lhwmCpuFanPath.empty() && g_lhwmAvailable;
-                    if (g_Config.showCpuUsage || g_Config.showCpuTemp || wantCpuHzHz || wantCpuPwrHz || wantCpuFanHz) {
-                        if (needSep) {
-                            ImGui::SameLine();
-                            ImGui::TextColored(OvColV(ImVec4(.35f, .35f, .40f, 1)), " | ");
-                            ImGui::SameLine();
-                        }
-                        const bool hasCpuTempVal = g_cpuTempAvailable && g_cpuTemp > 0;
-                        if (g_Config.showCpuUsage)
-                            ImGui::TextColored(OvColV(ColorByLoad(cpuUsage)), "%s", locale::TF("CPU %.0f%%", cpuUsage));
-                        else if (g_Config.showCpuTemp || wantCpuHzHz || wantCpuPwrHz || wantCpuFanHz)
-                            ImGui::TextColored(OvCol(.92f, .92f, .96f, 1), "%s", locale::T("CPU"));
-
-                        if (g_Config.showCpuTemp && hasCpuTempVal) {
-                            float dispTemp = ToDisplayTemp(g_cpuTemp, g_Config.useFahrenheit);
-                            ImVec4 tc = g_cpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
-                                      : g_cpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                       : ImVec4(.88f, .88f, .92f, 1);
-                            if (g_Config.showCpuUsage) ImGui::SameLine(0, 2);
-                            else ImGui::SameLine(0, 4);
-                            ImGui::TextColored(OvColV(tc), "%.0f\xC2\xB0%s", dispTemp,
-                                               g_Config.useFahrenheit ? "F" : "C");
-                        } else if (g_Config.showCpuTemp && !g_Config.showCpuUsage) {
-                            ImGui::SameLine(0, 2);
-                            ImGui::TextColored(OvCol(.50f, .50f, .55f, 1), "%s", locale::T("---"));
-                        }
-
-                        if (wantCpuHzHz) {
-                            ImGui::SameLine();
-                            ImGui::TextColored(OvColV(ImVec4(.35f, .35f, .40f, 1)), " | ");
-                            ImGui::SameLine();
-                            InlineFreqSparkMHz("##hz_cpu", g_cpuSpark, g_cpuSparkN, g_cpuClockMHz,
-                                               ImVec2(52.f * ovSc, 12.f * ovSc), 6.f * ovSc,
-                                               ImVec4(.62f, .62f, .68f, 1.f));
-                        }
-                        if (wantCpuPwrHz && g_cpuPower > 0.f) {
-                            ImGui::SameLine(0, 2);
-                            ImGui::TextColored(OvCol(.85f, .78f, .55f, 1), " %s", locale::TF("%.0fW", g_cpuPower));
-                        }
-                        if (wantCpuFanHz) {
-                            ImGui::SameLine(0, 2);
-                            ImGui::TextColored(OvCol(.60f, .80f, .90f, 1), " %s", locale::TF("%.0frpm", g_cpuFanRpm));
-                        }
-                        needSep = true;
-                    }
-                }
-
-                // GPU stats via LHWM
-                {
-                    const bool wantGpuHzHz =
-                        g_Config.showGpuCoreFreq && g_Config.gpuCoreFreqPath[0] && g_lhwmAvailable;
-                    const bool wantGpuPwrHz =
-                        g_Config.showGpuPower && !g_lhwmGpuPowerPath.empty() && g_lhwmAvailable;
-                    const bool wantGpuFanHz =
-                        g_Config.showGpuFan && !g_lhwmGpuFanPath.empty() && g_lhwmAvailable;
-                    if (g_Config.showGpuUsage || g_Config.showGpuTemp || wantGpuHzHz || wantGpuPwrHz || wantGpuFanHz) {
-                        if (needSep) {
-                            ImGui::SameLine();
-                            ImGui::TextColored(OvColV(ImVec4(.35f, .35f, .40f, 1)), " | ");
-                            ImGui::SameLine();
-                        }
-
-                        float dispGpuLoad = g_gpuUsage;
-                        float dispGpuTemp = g_gpuTemp;
-                        bool hasGpuData = g_lhwmAvailable && g_gpuCount > 0;
-
-                        if (hasGpuData) {
-                            if (g_Config.showGpuUsage)
-                                ImGui::TextColored(OvColV(ColorByLoad(dispGpuLoad)), "%s", locale::TF("GPU %.0f%%", dispGpuLoad));
-                            else if (g_Config.showGpuTemp || wantGpuHzHz || wantGpuPwrHz || wantGpuFanHz)
-                                ImGui::TextColored(OvColV(ImVec4(.92f, .92f, .96f, 1)), "GPU");
-
-                            if (g_Config.showGpuTemp && dispGpuTemp > 0) {
-                                float dispTemp = ToDisplayTemp(dispGpuTemp, g_Config.useFahrenheit);
-                                ImVec4 tc = dispGpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
-                                          : dispGpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                             : ImVec4(.88f, .88f, .92f, 1);
-                                if (g_Config.showGpuUsage) ImGui::SameLine(0, 2);
-                                else ImGui::SameLine(0, 4);
-                                ImGui::TextColored(OvColV(tc), "%.0f\xC2\xB0%s", dispTemp,
-                                                   g_Config.useFahrenheit ? "F" : "C");
-                            } else if (g_Config.showGpuTemp && !g_Config.showGpuUsage) {
-                                ImGui::SameLine(0, 2);
-                                ImGui::TextColored(OvCol(.50f, .50f, .55f, 1), "%s", locale::T("---"));
-                            }
-
-                            if (wantGpuHzHz) {
-                                ImGui::SameLine();
-                                ImGui::TextColored(OvColV(ImVec4(.35f, .35f, .40f, 1)), " | ");
-                                ImGui::SameLine();
-                                InlineFreqSparkMHz("##hz_gpu", g_gpuSpark, g_gpuSparkN, g_gpuCoreClockMHz,
-                                                   ImVec2(52.f * ovSc, 12.f * ovSc), 6.f * ovSc,
-                                                   ImVec4(.62f, .62f, .68f, 1.f));
-                            }
-                            if (wantGpuPwrHz && g_gpuPower > 0.f) {
-                                ImGui::SameLine(0, 2);
-                                ImGui::TextColored(OvCol(.85f, .78f, .55f, 1), " %s", locale::TF("%.0fW", g_gpuPower));
-                            }
-                            if (wantGpuFanHz) {
-                                ImGui::SameLine(0, 2);
-                                ImGui::TextColored(OvCol(.60f, .80f, .90f, 1), " %s", locale::TF("%.0frpm", g_gpuFanRpm));
-                            }
-                        } else {
-                            ImGui::TextColored(OvColV(ImVec4(.50f, .50f, .55f, 1)), "GPU N/A");
-                        }
-                        needSep = true;
-                    }
-                }
-
-                // VRAM
-                if (g_Config.showVRAM) {
-                    float dispVramUsed = g_vramUsed;
-                    float dispVramTotal = g_vramTotal;
-                    if (dispVramTotal > 0) {
-                        if (needSep) { ImGui::SameLine(); ImGui::TextColored(OvColV(ImVec4(.35f,.35f,.40f,1)), " | "); ImGui::SameLine(); }
-                        float vramPct = (dispVramUsed / dispVramTotal) * 100.0f;
-                        ImGui::TextColored(OvColV(ColorByLoad(vramPct)), "%s", locale::TF("VRAM %.0f%% %.1f/%.0fG", vramPct, dispVramUsed, dispVramTotal));
-                        needSep = true;
-                    }
-                }
-                
-                // RAM
-                if (g_Config.showRAM) {
-                    if (needSep) { ImGui::SameLine(); ImGui::TextColored(OvColV(ImVec4(.35f,.35f,.40f,1)), " | "); ImGui::SameLine(); }
-                    float pct = (ramUsed / ramTotal) * 100;
-                    ImGui::TextColored(OvColV(ColorByLoad(pct)), "%s", locale::TF("RAM %.0f%% %.1f/%.0fG", pct, ramUsed, ramTotal));
-                }
-                
-                // Disk temperature
-                if (g_Config.showDiskTemp && g_lhwmAvailable && g_diskCount > 0 && g_diskTemp > 0) {
-                    if (needSep) { ImGui::SameLine(); ImGui::TextColored(OvColV(ImVec4(.35f,.35f,.40f,1)), " | "); ImGui::SameLine(); }
-                    float dispTemp = ToDisplayTemp(g_diskTemp, g_Config.useFahrenheit);
-                    ImVec4 tc = g_diskTemp > 65 ? ImVec4(1, .3f, .3f, 1)
-                              : g_diskTemp > 50 ? ImVec4(1, .85f, .15f, 1)
-                                                : ImVec4(.88f, .88f, .92f, 1);
-                    ImGui::TextColored(OvColV(tc), "%s", locale::TF("Disk %.0f\xC2\xB0%s", dispTemp, g_Config.useFahrenheit ? "F" : "C"));
-                    needSep = true;
-                }
-
-                // Time on second line (compact)
-                if (g_Config.showTime) {
-                    char timeBuf[32] = {};
-                    if (g_Config.showTime)
-                        FormatOverlayTime(g_Config, timeBuf, sizeof(timeBuf));
-                    ImGui::SetWindowFontScale(0.78f * ovSc);
-                    if (g_Config.showTime)
-                        ImGui::TextColored(OvColV(ImVec4(.55f,.65f,.78f,1)), "%s", timeBuf);
-                    ImGui::SetWindowFontScale(ovSc);
-                }
                 ImGui::SetWindowFontScale(1.0f);
             }
             // ═══════════════════════════════════════════════════════════

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Internal/Internal.hpp"
+#include <optional>
 
 namespace RTLScript
 {
@@ -124,6 +125,7 @@ namespace RTLScript
 	RTL_SCRIPT_API size_t* GetPreviousCharElementIgnoringDiacritic(const UString& text, const size_t& element);
 
 	/// <summary>Gets the next char ignoring diacritic char.</summary>
+	/// <returns>Returns a size_t* value if nullptr nothing found.</returns>
 	RTL_SCRIPT_API size_t* GetNextCharElementIgnoringDiacritic(const UString& text, const size_t& element);
 
 	/// <summary>Get correct Unicode of Arabic/Farsi/Urdu letter depending on its position, previous, and next letters.</summary>
