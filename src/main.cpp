@@ -185,6 +185,8 @@ struct OverlayConfig {
     int  edgeMargin = 16;     // px gap from screen edge (vertical/horizontal presets)
     int  cornerRound = 8;    // bottom-corner radius (px) for horizontal compact bg
     int  selectedGpu = 0;     // selected GPU index (0 = first GPU)
+    int  selectedDisk = 0;    // selected disk index (0 = first disk)
+    bool showDiskTemp = false; // disk temperature (LHWM storage)
     int  overlayScale = 100;  // 50..200 % UI scale for all layouts
     bool showCpuPower = false;
     bool showGpuPower = false;
@@ -221,6 +223,16 @@ struct GpuInfo {
 };
 static GpuInfo g_gpuList[MAX_GPUS];
 static int g_gpuCount = 0;
+
+// ── Disk list (LHWM storage: /hdd/, /nvme/) ──
+#define MAX_DISKS 8
+struct DiskInfo {
+    char name[256];          // drive model (cleaned)
+    std::string tempPath;    // LHWM sensor path for disk temperature
+    int         tempPathPri = -1; // 1=name=="Temperature", 0=any other temp sensor
+};
+static DiskInfo g_diskList[MAX_DISKS];
+static int g_diskCount = 0;
 
 // Helper to convert Celsius to Fahrenheit
 inline float ToDisplayTemp(float celsius, bool useFahrenheit) {
@@ -412,6 +424,7 @@ static void LoadConfig(OverlayConfig& cfg)
     cfg.showGpuPower    = ReadIniInt("Display", "showGpuPower", 0) != 0;
     cfg.showCpuFan      = ReadIniInt("Display", "showCpuFan", 0) != 0;
     cfg.showGpuFan      = ReadIniInt("Display", "showGpuFan", 0) != 0;
+    cfg.showDiskTemp    = ReadIniInt("Display", "showDiskTemp", 0) != 0;
     cfg.showCpuFreq     = ReadIniInt("Frequency", "showCpuFreq", 0) != 0;
     cfg.showGpuCoreFreq = ReadIniInt("Frequency", "showGpuCoreFreq", 0) != 0;
     ReadIniStr("Frequency", "cpuFreqPath", cfg.cpuFreqPath, sizeof(cfg.cpuFreqPath));
@@ -473,6 +486,8 @@ static void LoadConfig(OverlayConfig& cfg)
     
     // GPU selection
     cfg.selectedGpu   = ReadIniInt("GPU", "selectedGpu", 0);
+    // Disk selection
+    cfg.selectedDisk  = ReadIniInt("Disk", "selectedDisk", 0);
     
     // Clamp values to valid ranges
     if (cfg.position < POS_TOP_LEFT || cfg.position > POS_BOTTOM_RIGHT) cfg.position = POS_TOP_LEFT;
@@ -481,6 +496,7 @@ static void LoadConfig(OverlayConfig& cfg)
     if (cfg.textOpacity < 20) cfg.textOpacity = 20;
     if (cfg.textOpacity > 100) cfg.textOpacity = 100;
     if (cfg.selectedGpu < 0) cfg.selectedGpu = 0;
+    if (cfg.selectedDisk < 0) cfg.selectedDisk = 0;
     if (cfg.layoutStyle < LAYOUT_VERTICAL || cfg.layoutStyle > LAYOUT_STEAM)
         cfg.layoutStyle = LAYOUT_VERTICAL;
     if (cfg.overlayScale < 50) cfg.overlayScale = 50;
@@ -568,6 +584,7 @@ static void SaveConfig(const OverlayConfig& cfg)
     WriteIniInt("Display", "showGpuPower", cfg.showGpuPower ? 1 : 0);
     WriteIniInt("Display", "showCpuFan", cfg.showCpuFan ? 1 : 0);
     WriteIniInt("Display", "showGpuFan", cfg.showGpuFan ? 1 : 0);
+    WriteIniInt("Display", "showDiskTemp", cfg.showDiskTemp ? 1 : 0);
 
     WriteIniInt("Frequency", "showCpuFreq", cfg.showCpuFreq ? 1 : 0);
     WriteIniInt("Frequency", "showGpuCoreFreq", cfg.showGpuCoreFreq ? 1 : 0);
@@ -598,6 +615,7 @@ static void SaveConfig(const OverlayConfig& cfg)
     
     // GPU selection
     WriteIniInt("GPU", "selectedGpu", cfg.selectedGpu);
+    WriteIniInt("Disk", "selectedDisk", cfg.selectedDisk);
 
     WriteIniStr("App", "language", cfg.language);
     WriteIniInt("App", "settingsTab", cfg.settingsTab);
@@ -902,6 +920,8 @@ static float g_cpuPower = 0.0f;            // CPU power draw in Watts
 static float g_gpuPower = 0.0f;            // GPU power draw in Watts
 static float g_cpuFanRpm = 0.0f;           // CPU fan speed in RPM
 static float g_gpuFanRpm = 0.0f;           // GPU fan speed in RPM
+static std::string g_lhwmDiskTempPath;    // active disk temperature sensor
+static float g_diskTemp = 0.0f;          // disk temperature (°C)
 
 // CPU / GPU core clock options and live values (MHz) + sparkline history
 static std::vector<std::pair<std::string, std::string>> g_cpuClockOpts;
@@ -2287,6 +2307,21 @@ static int FindGpuByName(const char* name) {
     return -1;
 }
 
+// True if a LHWM sensor path belongs to a storage device (SATA /hdd/ or NVMe /nvme/).
+// LHWM uses /hdd/{i}/ for SATA drives and /nvme/{i}/ for NVMe drives.
+static bool IsDiskPath(const std::string& p) {
+    return p.find("/hdd/") != std::string::npos ||
+           p.find("/nvme/") != std::string::npos;
+}
+
+// Find an existing disk in the list by name, or return -1
+static int FindDiskByName(const char* name) {
+    for (int i = 0; i < g_diskCount; i++) {
+        if (strcmp(g_diskList[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
 static bool IsGpuMemoryClockSensor(const std::string& name)
 {
     std::string n;
@@ -2378,6 +2413,7 @@ static bool InitLHWM()
         std::string cpuTempFallbackPath;
         int         cpuTempFallbackPri = -1;
         g_gpuCount = 0;  // Reset GPU count
+        g_diskCount = 0; // Reset disk count
         
         for (const auto& [hardwareName, sensorList] : sensors) {
             // Check if this is CPU or GPU hardware by hardware name
@@ -2412,6 +2448,27 @@ static bool InitLHWM()
                     g_gpuList[gpuIndex].powerPath.clear();
                     g_gpuList[gpuIndex].fanPath.clear();
                     g_gpuCount++;
+                }
+            }
+            
+            // Storage hardware (SATA /hdd/ or NVMe /nvme/) — detect by scanning
+            // this hardware's sensor paths, then find or create a disk entry.
+            bool isDiskHardware = false;
+            for (const auto& [sn, st, sp] : sensorList)
+                if (IsDiskPath(sp)) { isDiskHardware = true; break; }
+            int diskIndex = -1;
+            if (isDiskHardware && g_diskCount < MAX_DISKS) {
+                std::string cleanName = hardwareName;
+                size_t colonPos = cleanName.find(" : ");
+                if (colonPos != std::string::npos)
+                    cleanName = cleanName.substr(0, colonPos);
+                diskIndex = FindDiskByName(cleanName.c_str());
+                if (diskIndex < 0) {
+                    diskIndex = g_diskCount;
+                    snprintf(g_diskList[diskIndex].name, sizeof(g_diskList[diskIndex].name), "%s", cleanName.c_str());
+                    g_diskList[diskIndex].tempPath.clear();
+                    g_diskList[diskIndex].tempPathPri = -1;
+                    g_diskCount++;
                 }
             }
             
@@ -2529,6 +2586,27 @@ static bool InitLHWM()
                     }
                 }
 
+                // Disk temperature sensors (storage: /hdd/, /nvme/)
+                if (diskIndex >= 0 && sensorType == "Temperature" && IsDiskPath(sensorPath)) {
+                    // Exclude threshold sensors (warning/critical/threshold/limit)
+                    std::string nl;
+                    nl.reserve(sensorName.size());
+                    for (char c : sensorName) nl += (char)tolower((unsigned char)c);
+                    bool excluded = (nl.find("warning")  != std::string::npos ||
+                                     nl.find("critical") != std::string::npos ||
+                                     nl.find("threshold")!= std::string::npos ||
+                                     nl.find("limit")    != std::string::npos);
+                    if (!excluded) {
+                        int pri = (sensorName == "Temperature") ? 2
+                                : (sensorName == "Composite")  ? 1
+                                                                 : 0;
+                        if (pri > g_diskList[diskIndex].tempPathPri) {
+                            g_diskList[diskIndex].tempPath    = sensorPath;
+                            g_diskList[diskIndex].tempPathPri = pri;
+                        }
+                    }
+                }
+
                 if (sensorType == "Clock") {
                     if ((isCpuHardware || isCpuPath) && !isGpuPath) {
                         bool dup = false;
@@ -2563,6 +2641,16 @@ static bool InitLHWM()
             snprintf(g_gpuName, sizeof(g_gpuName), "%s", g_gpuList[idx].name);
         }
 
+        // Clamp selected disk to valid range and set active temp path
+        if (g_Config.selectedDisk >= g_diskCount) {
+            g_Config.selectedDisk = 0;
+        }
+        g_lhwmDiskTempPath.clear();
+        if (g_diskCount > 0) {
+            int didx = g_Config.selectedDisk;
+            g_lhwmDiskTempPath = g_diskList[didx].tempPath;
+        }
+
         ValidateFrequencyPaths();
         
         return !g_lhwmCpuTempPath.empty() || g_gpuCount > 0;
@@ -2594,6 +2682,11 @@ static void PollLHWMStats()
         // CPU temperature (stored in g_lhwmCpuTemp, used directly elsewhere)
         if (!g_lhwmCpuTempPath.empty()) {
             g_lhwmCpuTemp = LHWM::GetSensorValue(g_lhwmCpuTempPath);
+        }
+        
+        // Disk temperature
+        if (!g_lhwmDiskTempPath.empty()) {
+            g_diskTemp = LHWM::GetSensorValue(g_lhwmDiskTempPath);
         }
         
         // GPU stats - write directly to unified variables
@@ -2646,6 +2739,14 @@ static void SelectGpu(int index)
     snprintf(g_gpuName, sizeof(g_gpuName), "%s", g_gpuList[index].name);
 
     ValidateFrequencyPaths();
+}
+
+// Switch to a different disk by index
+static void SelectDisk(int index)
+{
+    if (index < 0 || index >= g_diskCount) return;
+    g_Config.selectedDisk = index;
+    g_lhwmDiskTempPath = g_diskList[index].tempPath;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3859,6 +3960,34 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                         else
                             RtlCheckbox(locale::T("  GPU VRAM Usage"), &g_Config.showVRAM);
                     }
+                    {
+                        const bool lhwmBusy = !g_lhwmInitFinished.load(std::memory_order_acquire);
+                        const bool lhwmBad  = !g_lhwmAvailable || g_diskCount == 0;
+                        if (lhwmBusy || lhwmBad)
+                            RtlCheckboxHint(locale::T("  Disk Temp"), &g_Config.showDiskTemp,
+                                            locale::T(lhwmBusy ? "(loading…)" : "(unavailable)"),
+                                            lhwmBusy ? ImVec4(.55f,.55f,.58f,1) : ImVec4(.9f,.4f,.2f,1));
+                        else
+                            RtlCheckbox(locale::T("  Disk Temp"), &g_Config.showDiskTemp);
+                    }
+                    if (g_Config.showDiskTemp && g_diskCount > 1) {
+                        ImGui::Indent(16.f);
+                        const char* previewName = (g_Config.selectedDisk >= 0 && g_Config.selectedDisk < g_diskCount)
+                            ? g_diskList[g_Config.selectedDisk].name
+                            : locale::T("Select Disk...");
+                        ImGui::SetNextItemWidth(-1);
+                        if (ImGui::BeginCombo("##diskselect", previewName)) {
+                            for (int i = 0; i < g_diskCount; i++) {
+                                bool isSelected = (g_Config.selectedDisk == i);
+                                if (ImGui::Selectable(g_diskList[i].name, isSelected))
+                                    SelectDisk(i);
+                                if (isSelected) ImGui::SetItemDefaultFocus();
+                            }
+                            ImGui::EndCombo();
+                        }
+                        RtlMutedText(locale::T("Multiple disks detected - select which to monitor"));
+                        ImGui::Unindent(16.f);
+                    }
                     RtlCheckbox(locale::T("  RAM Usage"), &g_Config.showRAM);
                     RtlCheckbox(locale::T("  Show process name"), &g_Config.showProcessName);
                     if (ImGui::IsItemHovered())
@@ -5001,6 +5130,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     ImGui::TextColored(OvColV(ColorByLoad(pct)), "%s", locale::TF("RAM %.0f%% %.1f/%.0fG", pct, ramUsed, ramTotal));
                 }
                 
+                // Disk temperature
+                if (g_Config.showDiskTemp && g_lhwmAvailable && g_diskCount > 0 && g_diskTemp > 0) {
+                    if (needSep) { ImGui::SameLine(); ImGui::TextColored(OvColV(ImVec4(.35f,.35f,.40f,1)), " | "); ImGui::SameLine(); }
+                    float dispTemp = ToDisplayTemp(g_diskTemp, g_Config.useFahrenheit);
+                    ImVec4 tc = g_diskTemp > 65 ? ImVec4(1, .3f, .3f, 1)
+                              : g_diskTemp > 50 ? ImVec4(1, .85f, .15f, 1)
+                                                : ImVec4(.88f, .88f, .92f, 1);
+                    ImGui::TextColored(OvColV(tc), "%s", locale::TF("Disk %.0f\xC2\xB0%s", dispTemp, g_Config.useFahrenheit ? "F" : "C"));
+                    needSep = true;
+                }
+
                 // Time on second line (compact)
                 if (g_Config.showTime) {
                     char timeBuf[32] = {};
