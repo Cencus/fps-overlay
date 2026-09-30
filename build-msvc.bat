@@ -30,14 +30,28 @@ echo Building FPS Overlay (Release x64)...
 echo.
 
 REM If a previous overlay.exe is still running, the link step fails with LNK1104.
-REM Try to stop it first (admin overlay runs elevated, so taskkill may need /F).
+REM The overlay always runs elevated (UAC manifest), so a plain taskkill from a
+REM non-admin shell is denied — stop it through an elevated taskkill (UAC prompt).
 tasklist /FI "IMAGENAME eq overlay.exe" 2>nul | findstr /I "overlay.exe" >nul
-if %ERRORLEVEL% EQU 0 (
-    echo A running overlay.exe was detected — stopping it before linking...
-    taskkill /F /IM overlay.exe >nul 2>&1
-    REM Give the OS a moment to release the file handle
-    timeout /t 1 /nobreak >nul
+if %ERRORLEVEL% NEQ 0 goto skipkill
+echo A running overlay.exe was detected — stopping it before linking (UAC prompt)...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath 'taskkill' -ArgumentList '/F','/IM','overlay.exe' -Verb RunAs -Wait" >nul 2>&1
+set /a KILLWAIT=0
+:waitkill
+tasklist /FI "IMAGENAME eq overlay.exe" 2>nul | findstr /I "overlay.exe" >nul
+if %ERRORLEVEL% NEQ 0 goto killed
+set /a KILLWAIT+=1
+if %KILLWAIT% GEQ 10 (
+    echo ERROR: overlay.exe could not be stopped - close it manually and rebuild.
+    exit /b 1
 )
+REM ping-sleep: timeout /t 1 refuses to run when stdin is redirected (CI / background shells)
+ping -n 2 127.0.0.1 >nul 2>&1
+goto waitkill
+:killed
+REM Give the OS a moment to release the file handle
+ping -n 2 127.0.0.1 >nul 2>&1
+:skipkill
 
 if not exist "build\overlay" mkdir "build\overlay"
 

@@ -693,11 +693,15 @@ static constexpr float kHudFsFps    = 20.f;   // .fps
 static constexpr float kHudTracking = 0.3f;   // .lb letter-spacing
 static constexpr int   kHudStrCap   = 64;
 
-static const ImVec4 kHudLabelCol (1.f, 1.f, 1.f, 0.50f);            // rgba(255,255,255,.5)
+static const ImVec4 kHudLabelCol (1.f, 1.f, 1.f, 0.68f);            // draft's .5 was too dim to glance-read on the dark bg
+static const ImVec4 kHudMutedCol (1.f, 1.f, 1.f, 0.55f);            // detail runs: one notch below labels
 static const ImVec4 kHudValueCol (1.f, 1.f, 1.f, 1.00f);            // #fff
-static const ImVec4 kHudOkCol    (0.3647f, 0.7922f, 0.6471f, 1.f);  // .ok   #5DCAA5
-static const ImVec4 kHudWarnCol  (0.9373f, 0.6235f, 0.1529f, 1.f);  // .warn #EF9F27
-static const ImVec4 kHudHotCol   (0.9412f, 0.5843f, 0.5843f, 1.f);  // .hot  #F09595
+// Traffic-light trio (green/yellow/red), shared with the vertical & Steam layouts:
+// saturated enough to read at a glance on the dark bar, softened a touch vs raw
+// #0F0/#FF0/#F00 so it doesn't vibrate. Replaces the html draft's pastel .ok/.warn/.hot.
+static const ImVec4 kHudOkCol    (0.18f, 0.94f, 0.45f, 1.f);        // #2EF073
+static const ImVec4 kHudWarnCol  (1.00f, 0.85f, 0.15f, 1.f);        // #FFD926
+static const ImVec4 kHudHotCol   (1.00f, 0.25f, 0.25f, 1.f);        // #FF4040
 static const ImVec4 kHudBgCol    (0.0706f, 0.0745f, 0.0863f, 1.f);  // rgba(18,19,22)
 static const ImVec4 kHudBorderCol(1.f, 1.f, 1.f, 0.14f);            // border
 static const ImVec4 kHudSepCol   (1.f, 1.f, 1.f, 0.16f);            // separator
@@ -4816,6 +4820,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
             //    be sized to the exact bar rect (no one-frame clip while it settles) ──
             static std::vector<HudSeg> s_hudSegs;
             float hudBarW = 1.f, hudBarH = 1.f;
+            float hudFade = 1.f;   // startup settle-gate fade-in (0 = bar not painted yet)
             const float hudPadX   = kHudSegPadX * ovSc;
             const float hudGap    = kHudSegGap  * ovSc;
             const float hudBarPad = kHudBarPadX * ovSc;
@@ -4936,7 +4941,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     addText(s, fReg, kHudFsLabel, kHudLabelCol, false, true, locale::T("VRAM"));
                     addText(s, fSemi, kHudFsValue, kHudValueCol, true, false,
                             HudStr("%.0f%%", (g_vramUsed / g_vramTotal) * 100.f));
-                    addText(s, fReg, kHudFsTemp, kHudLabelCol, true, false,
+                    addText(s, fReg, kHudFsTemp, kHudMutedCol, true, false,
                             HudStr("%.1f/%.0fG", g_vramUsed, g_vramTotal));
                     s_hudSegs.push_back(std::move(s));
                 }
@@ -4948,7 +4953,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     // Occupancy normally stays white; only RAM close to full is flagged.
                     addText(s, fSemi, kHudFsValue, pct > 90.f ? kHudHotCol : kHudValueCol, true, false,
                             HudStr("%.0f%%", pct));
-                    addText(s, fReg, kHudFsTemp, kHudLabelCol, true, false,
+                    addText(s, fReg, kHudFsTemp, kHudMutedCol, true, false,
                             HudStr("%.1f/%.0fG", ramUsed, ramTotal));
                     s_hudSegs.push_back(std::move(s));
                 }
@@ -4986,12 +4991,38 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                             it.w = HudTextRun(nullptr, it.font, it.size, ImVec2(0.f, 0.f), 0,
                                               it.text, it.tracked ? hudTrack : 0.f, it.tabular);
                         }
+                        s.w += it.w;
                     }
                 }
                 hudBarW = hudBarPad * 2.f;
                 for (const HudSeg& s : s_hudSegs)
                     hudBarW += hudPadX * 2.f + s.w;
                 if (hudBarW < 1.f) hudBarW = 1.f;
+
+                // ── startup settle gate ──
+                // LHWM init lands a few seconds in and flips the GPU/VRAM/SSD segments
+                // in, reflowing the centred bar. Paint nothing until the bar's shape
+                // (segment count + measured width) has been stable for 0.75s, capped
+                // at 8s from the first horizontal frame; then fade in over 0.2s.
+                // Runs once per process: later shows (settings round-trips) are instant.
+                static double s_gateFirstT  = -1.0;
+                static double s_gateStableT = -1.0;
+                static double s_gateShowT   = -1.0;
+                static int    s_gateSig     = -1;
+                static bool   s_gateDone    = false;
+                const double  gateNow = ImGui::GetTime();
+                if (s_gateFirstT < 0.0) { s_gateFirstT = gateNow; s_gateStableT = gateNow; }
+                const int gateSig = (int)s_hudSegs.size() * 100000 + (int)(hudBarW * 2.f);
+                if (!s_gateDone) {
+                    if (gateSig != s_gateSig) { s_gateSig = gateSig; s_gateStableT = gateNow; }
+                    if ((gateNow - s_gateStableT >= 0.75) || (gateNow - s_gateFirstT >= 8.0)) {
+                        s_gateDone  = true;
+                        s_gateShowT = gateNow;
+                    }
+                }
+                hudFade = s_gateDone
+                        ? ImClamp((float)((gateNow - s_gateShowT) / 0.2), 0.f, 1.f)
+                        : 0.f;
             }
 
             if (g_Config.layoutStyle == LAYOUT_STEAM) {
@@ -5301,13 +5332,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 }
 
                 const ImVec2 wp  = ImGui::GetWindowPos();
-                const float  bgA = OverlayBgAlpha(ctrlHeld);
+                const float  bgA = OverlayBgAlpha(ctrlHeld) * hudFade;   // 0 while settle-gated
                 const float  rnd = ImMin((float)g_Config.cornerRound * ovSc, hudBarH * 0.5f);
 
                 if (!s_hudSegs.empty() && bgA > 0.f) {
                     const ImVec2 p0 = wp;
                     const ImVec2 p1 = ImVec2(wp.x + hudBarW, wp.y + hudBarH);
-                    const ImU32  bc = ImGui::GetColorU32(kHudBorderCol);
+                    const ImU32  bc = ImGui::GetColorU32(ImVec4(kHudBorderCol.x, kHudBorderCol.y,
+                                                                kHudBorderCol.z,
+                                                                kHudBorderCol.w * hudFade));
 
                     dl->AddRectFilled(p0, p1,
                                       ImGui::GetColorU32(ImVec4(kHudBgCol.x, kHudBgCol.y,
@@ -5315,21 +5348,27 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                                       rnd, ImDrawFlags_RoundCornersBottom);
 
                     // Border with the top edge omitted (border-top:none), so the bar
-                    // reads as hung from the screen edge rather than floating.
-                    dl->AddLine(ImVec2(p0.x, p0.y), ImVec2(p0.x, p1.y - rnd), bc, hudLineT);
-                    dl->AddLine(ImVec2(p1.x, p0.y), ImVec2(p1.x, p1.y - rnd), bc, hudLineT);
-                    dl->AddLine(ImVec2(p0.x + rnd, p1.y), ImVec2(p1.x - rnd, p1.y), bc, hudLineT);
-                    dl->PathArcTo(ImVec2(p0.x + rnd, p1.y - rnd), rnd, IM_PI, IM_PI * 0.5f, 16);
+                    // reads as hung from the screen edge rather than floating. CSS
+                    // paints the border inside the box and the window clip rect ends
+                    // exactly at the bar edge, so inset the hairline by half its
+                    // thickness — centred on the edge its outer half would be clipped.
+                    const float bi = hudLineT * 0.5f;
+                    const float br = ImMax(rnd - bi, 0.f);
+                    dl->AddLine(ImVec2(p0.x + bi, p0.y), ImVec2(p0.x + bi, p1.y - rnd), bc, hudLineT);
+                    dl->AddLine(ImVec2(p1.x - bi, p0.y), ImVec2(p1.x - bi, p1.y - rnd), bc, hudLineT);
+                    dl->AddLine(ImVec2(p0.x + rnd, p1.y - bi), ImVec2(p1.x - rnd, p1.y - bi), bc, hudLineT);
+                    dl->PathArcTo(ImVec2(p0.x + bi + br, p1.y - bi - br), br, IM_PI, IM_PI * 0.5f, 16);
                     dl->PathStroke(bc, 0, hudLineT);
-                    dl->PathArcTo(ImVec2(p1.x - rnd, p1.y - rnd), rnd, IM_PI * 0.5f, 0.f, 16);
+                    dl->PathArcTo(ImVec2(p1.x - bi - br, p1.y - bi - br), br, IM_PI * 0.5f, 0.f, 16);
                     dl->PathStroke(bc, 0, hudLineT);
                 }
 
-                const ImU32 sepU32  = ImGui::GetColorU32(kHudSepCol);
+                const ImU32 sepU32  = ImGui::GetColorU32(
+                    ImVec4(kHudSepCol.x, kHudSepCol.y, kHudSepCol.z, kHudSepCol.w * hudFade));
                 const float centerY = wp.y + hudBarH * 0.5f;
                 float penX = wp.x + hudBarPad;
 
-                for (size_t si = 0; si < s_hudSegs.size(); ++si) {
+                for (size_t si = 0; hudFade > 0.f && si < s_hudSegs.size(); ++si) {
                     const HudSeg& s = s_hudSegs[si];
 
                     // .seg + .seg::before — a 0.5px hairline on all but the first.
@@ -5363,7 +5402,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                             ImGui::SetCursorPos(ImVec2(penX - wp.x, hudBarH * 0.5f - fh * 0.5f));
                             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
                                                 ImVec2(4.f * ovSc, 2.f * ovSc));
-                            ImGui::PushStyleColor(ImGuiCol_PlotLines, kHudOkCol);
+                            ImGui::PushStyleColor(ImGuiCol_PlotLines,
+                                                  ImVec4(kHudOkCol.x, kHudOkCol.y, kHudOkCol.z,
+                                                         kHudOkCol.w * hudFade));
                             ImGui::PlotLines("##spark", it.hist, it.histN, 0, nullptr,
                                              FLT_MAX, FLT_MAX, it.sparkInner);
                             ImGui::PopStyleColor();
@@ -5371,8 +5412,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                             ImGui::PopID();
                         } else {
                             HudTextRun(dl, it.font, it.size, ImVec2(penX, baseY - it.ascent),
-                                       ImGui::GetColorU32(it.col), it.text,
-                                       it.tracked ? hudTrack : 0.f, it.tabular);
+                                       ImGui::GetColorU32(ImVec4(it.col.x, it.col.y, it.col.z,
+                                                                 it.col.w * hudFade)),
+                                       it.text, it.tracked ? hudTrack : 0.f, it.tabular);
                         }
                         penX += it.w;
                     }
