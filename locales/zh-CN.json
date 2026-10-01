@@ -110,6 +110,8 @@
       "Manual hide for screenshots/recording. Press Ctrl + the Hide key to fully hide the overlay and pause ALL data collection (CPU/GPU/RAM/FPS). Press the same combination again to resume. The tray menu's Show Overlay also resumes.": "用于截图/录屏的手动隐藏。按 Ctrl + 隐藏键 可完全隐藏悬浮层并暂停所有数据采集（CPU/GPU/内存/FPS）。再按一次相同组合即可恢复。托盘菜单的“显示悬浮层”也可恢复。",
       "STARTUP": "启动",
       "  Start overlay immediately": "  立即启动悬浮层",
+      "  Launch at Windows startup": "  开机自启动",
+      "Creates a Task Scheduler logon task with highest privileges, so the admin overlay starts at login without a UAC prompt.": "创建最高权限的任务计划程序登录任务，使管理员权限的悬浮层在登录时自动启动，不弹 UAC 提示。",
       "Skip this window and start the overlay directly next time": "下次跳过此窗口并直接启动悬浮层",
       "DETECTED HARDWARE": "检测到的硬件",
       "CPU:  %s": "CPU：  %s",

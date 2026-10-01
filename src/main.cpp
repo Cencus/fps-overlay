@@ -172,6 +172,7 @@ struct OverlayConfig {
     int  layoutStyle = LAYOUT_VERTICAL;
     bool useFahrenheit = false; // false = Celsius, true = Fahrenheit
     bool autoStart = false;   // skip config window and start overlay immediately
+    bool startWithWindows = false; // Task Scheduler logon task (highest privileges, no UAC prompt)
     int  position = POS_TOP_LEFT; // POS_* constants
     int  opacity  = 85;       // 0..100 % overlay background (all layouts)
     int  textOpacity = 100;   // 20..100 % overlay text alpha
@@ -441,6 +442,7 @@ static void LoadConfig(OverlayConfig& cfg)
     }
     cfg.useFahrenheit = ReadIniInt("Layout", "useFahrenheit", 0) != 0;
     cfg.autoStart     = ReadIniInt("Layout", "autoStart", 0) != 0;
+    cfg.startWithWindows = ReadIniInt("App", "startWithWindows", 0) != 0;
     {
         const int posVer = ReadIniInt("Layout", "positionVer", 0);
         int pos = ReadIniInt("Layout", "position", 0);
@@ -596,6 +598,7 @@ static void SaveConfig(const OverlayConfig& cfg)
     WriteIniInt("Layout", "horizontal", cfg.layoutStyle == LAYOUT_HORIZONTAL ? 1 : 0);
     WriteIniInt("Layout", "useFahrenheit", cfg.useFahrenheit ? 1 : 0);
     WriteIniInt("Layout", "autoStart", cfg.autoStart ? 1 : 0);
+    WriteIniInt("App", "startWithWindows", cfg.startWithWindows ? 1 : 0);
     WriteIniInt("Layout", "position", cfg.position);
     WriteIniInt("Layout", "positionVer", 2);
     WriteIniInt("Layout", "opacity", cfg.opacity);
@@ -2089,6 +2092,56 @@ static void ClearPawnIORebootPendingAll()
     DeletePawnIORebootPendingStateFile();
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Windows startup: a Task Scheduler logon task with highest privileges, so the
+// admin-manifested overlay starts at login without a UAC consent prompt.
+// ═══════════════════════════════════════════════════════════════════════════
+static const wchar_t* kStartupTaskName = L"FPSOverlay";
+
+static bool RunHiddenAndWait(wchar_t* cmdLine, DWORD timeoutMs = 8000)
+{
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(nullptr, cmdLine, nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return false;
+    WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+static bool QueryStartupTaskExists()
+{
+    wchar_t cmd[256];
+    // NOTE: no ">nul" here — redirection is cmd.exe syntax; CreateProcessW would
+    // pass it to schtasks as a bogus argument and every call would fail.
+    swprintf_s(cmd, L"schtasks /query /tn \"%s\"", kStartupTaskName);
+    return RunHiddenAndWait(cmd, 5000);
+}
+
+// Create or delete the logon task; returns whether the desired end state is real.
+static bool ApplyStartupTask(bool want)
+{
+    wchar_t cmd[1024];
+    if (want) {
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        swprintf_s(cmd, L"schtasks /create /tn \"%s\" /tr \"\\\"%s\\\"\" /sc onlogon /rl highest /f",
+                   kStartupTaskName, exe);
+        if (!RunHiddenAndWait(cmd))
+            return QueryStartupTaskExists();
+    } else {
+        swprintf_s(cmd, L"schtasks /delete /tn \"%s\" /f", kStartupTaskName);
+        RunHiddenAndWait(cmd);
+    }
+    return QueryStartupTaskExists() == want;
+}
+
 // Approximate last boot in the same UTC FILETIME domain as GetSystemTimeAsFileTime (install marker).
 // Avoids WMI/CIM timezone mismatches that kept the reboot gate latched after a real restart.
 static bool ApproxLastBootFromUptimeFileTime(FILETIME* pft)
@@ -3379,6 +3432,7 @@ void SwitchToConfig()
         cx, cy, kConfigDlgOuterW, ch, nullptr, nullptr, g_hInstance, nullptr);
 
     InitBackends();
+    g_Config.startWithWindows = QueryStartupTaskExists();   // checkbox mirrors the real task state
     ShowWindow(g_hwnd, SW_SHOW);
     g_Mode = MODE_CONFIG;
 }
@@ -4367,6 +4421,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     RtlCheckbox(locale::T("  Start overlay immediately"), &g_Config.autoStart);
                     if (ImGui::IsItemHovered())
                         TooltipWrapped(locale::T("Skip this window and start the overlay directly next time"));
+                    ImGui::Spacing();
+                    if (RtlCheckbox(locale::T("  Launch at Windows startup"), &g_Config.startWithWindows)) {
+                        if (!ApplyStartupTask(g_Config.startWithWindows))
+                            g_Config.startWithWindows = QueryStartupTaskExists();
+                        SaveConfig(g_Config);
+                    }
+                    if (ImGui::IsItemHovered())
+                        TooltipWrapped(locale::T("Creates a Task Scheduler logon task with highest privileges, "
+                                                  "so the admin overlay starts at login without a UAC prompt."));
                 }
                 else if (g_Config.settingsTab == SETTINGS_TAB_AUTOHIDE) {
                     RtlSectionTitle(locale::T("AUTO-HIDE"));
