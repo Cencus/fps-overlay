@@ -696,8 +696,11 @@ static constexpr float kHudFsFps    = 20.f;   // .fps
 static constexpr float kHudTracking = 0.3f;   // .lb letter-spacing
 static constexpr int   kHudStrCap   = 64;
 
-static const ImVec4 kHudLabelCol (1.f, 1.f, 1.f, 0.68f);            // draft's .5 was too dim to glance-read on the dark bg
-static const ImVec4 kHudMutedCol (1.f, 1.f, 1.f, 0.55f);            // detail runs: one notch below labels
+// Labels/details were white @ .68/.55 alpha — readable on the dark bar but washed
+// out over bright game frames. Switched to near-opaque warm greys (#D6D2CF family)
+// per the readability pass: brightness now comes from the colour itself.
+static const ImVec4 kHudLabelCol (0.839f, 0.824f, 0.812f, 1.f);     // #D6D2CF
+static const ImVec4 kHudMutedCol (0.718f, 0.702f, 0.686f, 1.f);     // #B7B3AF — one notch below labels
 static const ImVec4 kHudValueCol (1.f, 1.f, 1.f, 1.00f);            // #fff
 // Traffic-light trio (green/yellow/red), shared with the vertical & Steam layouts:
 // saturated enough to read at a glance on the dark bar, softened a touch vs raw
@@ -4948,16 +4951,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                             addText(s, fSemi, kHudFsValue, kHudValueCol, true, false,
                                     HudStr("%.0f%%", cpuUsage));
                         if (g_Config.showCpuTemp && g_cpuTempAvailable && g_cpuTemp > 0)
-                            addText(s, fReg, kHudFsTemp, HudTempCol(g_cpuTemp, 70.f, 80.f), true, false,
+                            addText(s, fSemi, kHudFsTemp, HudTempCol(g_cpuTemp, 70.f, 80.f), true, false,
                                     HudStr("%.0f\xC2\xB0%s", ToDisplayTemp(g_cpuTemp, g_Config.useFahrenheit),
                                            g_Config.useFahrenheit ? "F" : "C"));
                         else if (g_Config.showCpuTemp && !g_Config.showCpuUsage)
                             addText(s, fReg, kHudFsTemp, kHudLabelCol, false, false, locale::T("---"));
                         if (wantPwr && g_cpuPower > 0.f)
-                            addText(s, fReg, kHudFsTemp, kHudValueCol, true, false,
+                            addText(s, fSemi, kHudFsTemp, kHudValueCol, true, false,
                                     HudStr("%.0fW", g_cpuPower));
                         if (wantFan)
-                            addText(s, fReg, kHudFsTemp, kHudValueCol, true, false,
+                            addText(s, fSemi, kHudFsTemp, kHudValueCol, true, false,
                                     HudStr("%.0frpm", g_cpuFanRpm));
                         if (wantHz)
                             addSpark(s, g_cpuSpark, g_cpuSparkN, ImVec2(52.f * ovSc, 12.f * ovSc));
@@ -4978,16 +4981,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                                 addText(s, fSemi, kHudFsValue, kHudValueCol, true, false,
                                         HudStr("%.0f%%", g_gpuUsage));
                             if (g_Config.showGpuTemp && g_gpuTemp > 0)
-                                addText(s, fReg, kHudFsTemp, HudTempCol(g_gpuTemp, 70.f, 80.f), true, false,
+                                addText(s, fSemi, kHudFsTemp, HudTempCol(g_gpuTemp, 70.f, 80.f), true, false,
                                         HudStr("%.0f\xC2\xB0%s", ToDisplayTemp(g_gpuTemp, g_Config.useFahrenheit),
                                                g_Config.useFahrenheit ? "F" : "C"));
                             else if (g_Config.showGpuTemp && !g_Config.showGpuUsage)
                                 addText(s, fReg, kHudFsTemp, kHudLabelCol, false, false, locale::T("---"));
                             if (wantPwr && g_gpuPower > 0.f)
-                                addText(s, fReg, kHudFsTemp, kHudValueCol, true, false,
+                                addText(s, fSemi, kHudFsTemp, kHudValueCol, true, false,
                                         HudStr("%.0fW", g_gpuPower));
                             if (wantFan)
-                                addText(s, fReg, kHudFsTemp, kHudValueCol, true, false,
+                                addText(s, fSemi, kHudFsTemp, kHudValueCol, true, false,
                                         HudStr("%.0frpm", g_gpuFanRpm));
                             if (wantHz)
                                 addSpark(s, g_gpuSpark, g_gpuSparkN, ImVec2(52.f * ovSc, 12.f * ovSc));
