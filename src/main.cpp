@@ -13,6 +13,11 @@
 
 #include <windows.h>
 #include <dwmapi.h>
+
+// Screenshot / screen-recording exclusion (Windows 10 2004+). Older SDKs lack the macro.
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
 #include <d3d11.h>
 #include <dxgi.h>
 #include <shellapi.h>
@@ -177,6 +182,8 @@ struct OverlayConfig {
     int  opacity  = 85;       // 0..100 % overlay background (all layouts)
     int  textOpacity = 100;   // 20..100 % overlay text alpha
     bool transparentBackground = false; // force background alpha to 0
+    bool excludeFromCapture = true;     // invisible to screenshots/recordings (WDA_EXCLUDEFROMCAPTURE)
+    bool burnInShift = true;            // slowly drift the HUD (a few px) to avoid OLED burn-in
     int  toggleKey = VK_INSERT;
     int  exitKey   = VK_END;
     int  hideKey     = VK_F10;    // manual hide hotkey (screenshot/recording mode)
@@ -459,6 +466,8 @@ static void LoadConfig(OverlayConfig& cfg)
     cfg.opacity       = ReadIniInt("Layout", "opacity", 85);
     cfg.textOpacity   = ReadIniInt("Layout", "textOpacity", 100);
     cfg.transparentBackground = ReadIniInt("Layout", "transparentBackground", 0) != 0;
+    cfg.excludeFromCapture    = ReadIniInt("Layout", "excludeFromCapture", 1) != 0;
+    cfg.burnInShift           = ReadIniInt("Layout", "burnInShift", 1) != 0;
     cfg.customX       = ReadIniFloat("Layout", "customX", -1.0f);
     cfg.customY       = ReadIniFloat("Layout", "customY", -1.0f);
     cfg.edgeMargin    = ReadIniInt("Layout", "edgeMargin", 16);
@@ -604,6 +613,8 @@ static void SaveConfig(const OverlayConfig& cfg)
     WriteIniInt("Layout", "opacity", cfg.opacity);
     WriteIniInt("Layout", "textOpacity", cfg.textOpacity);
     WriteIniInt("Layout", "transparentBackground", cfg.transparentBackground ? 1 : 0);
+    WriteIniInt("Layout", "excludeFromCapture", cfg.excludeFromCapture ? 1 : 0);
+    WriteIniInt("Layout", "burnInShift", cfg.burnInShift ? 1 : 0);
     WriteIniFloat("Layout", "customX", cfg.customX);
     WriteIniFloat("Layout", "customY", cfg.customY);
     WriteIniInt("Layout", "edgeMargin", cfg.edgeMargin);
@@ -648,6 +659,28 @@ static bool          g_Running    = true;
 static bool          g_OvlVisible    = true;
 static bool          g_manualHidden  = false; // Ctrl+hideKey: full hide, no data collection
 static bool          g_wasVisible    = true;  // mirror of last ShowWindow state (resets on manual-hide)
+// Screenshot/recording exclusion support. Assumed available; cleared the first time
+// SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) fails (pre-Win10 2004).
+static bool          g_captureExclSupported = true;
+// True while the D3D11 device + ImGui backends are initialised (guards shutdown/draw paths).
+static bool          g_backendsReady = false;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Foreground-window WinEvent hook
+// Polling GetForegroundWindow() is cheap, but waiting for the game to come back
+// needed a blind Sleep(300) while the overlay is hidden. The hook turns that into
+// an instant wake-up: the callback just records the HWND, the main loop already
+// re-reads GetForegroundWindow() every iteration.
+// ═══════════════════════════════════════════════════════════════════════════
+static HWINEVENTHOOK g_fgHook = nullptr;
+static std::atomic<HWND> g_fgEventHwnd{ nullptr };
+
+static void CALLBACK ForegroundWinEvent(HWINEVENTHOOK, DWORD event, HWND hwnd,
+                                        LONG, LONG, DWORD, DWORD)
+{
+    if (event == EVENT_SYSTEM_FOREGROUND)
+        g_fgEventHwnd.store(hwnd, std::memory_order_relaxed);
+}
 
 // Overlay text color with configurable text opacity.
 static ImVec4 OvCol(float r, float g, float b, float a = 1.f)
@@ -1305,7 +1338,7 @@ void    UpdateTrayTooltip();
 void    SwitchToOverlay();
 void    SwitchToConfig();
 void    ShutdownBackends();
-void    InitBackends();
+bool    InitBackends();
 void    ApplyStyle();
 static float GetCpuUsage();
 
@@ -1569,8 +1602,17 @@ static bool IsForegroundFullscreen(HWND hwnd)
 static bool IsForegroundGame(HWND fg, DWORD pid)
 {
     if (!fg || fg == g_hwnd || !pid) return false;
-    char exe[256];
-    GetProcessExeNameLower(pid, exe, sizeof(exe));
+    // This runs on every frame while the overlay is visible, so cache the exe name per
+    // foreground window: OpenProcess + QueryFullProcessImageNameW are two syscalls each.
+    static HWND  s_cachedFg  = nullptr;
+    static DWORD s_cachedPid = 0;
+    static char  s_cachedExe[256] = "";
+    if (fg != s_cachedFg || pid != s_cachedPid) {
+        s_cachedFg  = fg;
+        s_cachedPid = pid;
+        GetProcessExeNameLower(pid, s_cachedExe, sizeof(s_cachedExe));
+    }
+    const char* exe = s_cachedExe;
     if (!exe[0]) return false; // can't identify -> don't show (avoid flicker)
     if (IsNameInCsv(exe, kBuiltInBlacklist) || IsNameInCsv(exe, g_Config.gameBlacklist))
         return false;
@@ -2880,51 +2922,84 @@ static void LhwmBackgroundInitThread()
     g_lhwmInitFinished.store(true, std::memory_order_release);
 }
 
-static void PollLHWMStats()
+// ═══════════════════════════════════════════════════════════════════════════
+// Sensor polling worker
+// Every poll crosses the C++/CLI boundary into LibreHardwareMonitor (.NET) up to ten
+// times; doing that on the render thread costs visible frame-time spikes. The render
+// thread only publishes the sensor paths it wants, a worker thread performs the calls
+// and writes the plain float results. Those floats are display-only and written by a
+// single thread, so relaxed reads from the renderer are fine.
+// ═══════════════════════════════════════════════════════════════════════════
+struct SensorRequest {
+    std::string cpuTemp, diskTemp, gpuTemp, gpuLoad, vramUsed, vramTotal;
+    std::string cpuPower, gpuPower, cpuFan, gpuFan;
+    bool        valid = false;
+};
+
+static std::mutex        g_sensorReqMx;
+static SensorRequest     g_sensorReq;                    // guarded by g_sensorReqMx
+static std::atomic<bool> g_sensorPollNow{ false };
+static std::atomic<bool> g_sensorStop{ false };
+static std::thread       g_sensorThread;
+
+// Main thread: snapshot the current sensor paths (a few cheap string copies, no LHWM calls).
+static void PublishSensorRequest()
 {
-    if (!g_lhwmAvailable) return;
-    
-    try {
-        // CPU temperature (stored in g_lhwmCpuTemp, used directly elsewhere)
-        if (!g_lhwmCpuTempPath.empty()) {
-            g_lhwmCpuTemp = LHWM::GetSensorValue(g_lhwmCpuTempPath);
+    SensorRequest req;
+    req.cpuTemp   = g_lhwmCpuTempPath;
+    req.diskTemp  = g_lhwmDiskTempPath;
+    req.gpuTemp   = g_lhwmGpuTempPath;
+    req.gpuLoad   = g_lhwmGpuLoadPath;
+    req.vramUsed  = g_lhwmGpuVramUsedPath;
+    req.vramTotal = g_lhwmGpuVramTotalPath;
+    req.cpuPower  = g_lhwmCpuPowerPath;
+    req.gpuPower  = g_lhwmGpuPowerPath;
+    req.cpuFan    = g_lhwmCpuFanPath;
+    req.gpuFan    = g_lhwmGpuFanPath;
+    req.valid     = g_lhwmAvailable;
+    std::lock_guard<std::mutex> lk(g_sensorReqMx);
+    g_sensorReq = std::move(req);
+}
+
+static void SensorWorkerThread()
+{
+    while (!g_sensorStop.load(std::memory_order_relaxed)) {
+        if (!g_sensorPollNow.exchange(false)) { Sleep(100); continue; }
+        SensorRequest req;
+        {
+            std::lock_guard<std::mutex> lk(g_sensorReqMx);
+            req = g_sensorReq;
         }
-        
-        // Disk temperature
-        if (!g_lhwmDiskTempPath.empty()) {
-            g_diskTemp = LHWM::GetSensorValue(g_lhwmDiskTempPath);
+        if (!req.valid) continue;
+        try {
+            if (!req.cpuTemp.empty())   g_lhwmCpuTemp = LHWM::GetSensorValue(req.cpuTemp);
+            if (!req.diskTemp.empty())  g_diskTemp    = LHWM::GetSensorValue(req.diskTemp);
+            if (!req.gpuTemp.empty())   g_gpuTemp     = LHWM::GetSensorValue(req.gpuTemp);
+            if (!req.gpuLoad.empty())   g_gpuUsage    = LHWM::GetSensorValue(req.gpuLoad);
+            if (!req.vramUsed.empty())  g_vramUsed    = LHWM::GetSensorValue(req.vramUsed) / 1024.0f;
+            if (!req.vramTotal.empty()) g_vramTotal   = LHWM::GetSensorValue(req.vramTotal) / 1024.0f;
+            if (!req.cpuPower.empty())  g_cpuPower    = LHWM::GetSensorValue(req.cpuPower);
+            if (!req.gpuPower.empty())  g_gpuPower    = LHWM::GetSensorValue(req.gpuPower);
+            if (!req.cpuFan.empty())    g_cpuFanRpm   = LHWM::GetSensorValue(req.cpuFan);
+            if (!req.gpuFan.empty())    g_gpuFanRpm   = LHWM::GetSensorValue(req.gpuFan);
         }
-        
-        // GPU stats - write directly to unified variables
-        if (!g_lhwmGpuTempPath.empty()) {
-            g_gpuTemp = LHWM::GetSensorValue(g_lhwmGpuTempPath);
-        }
-        if (!g_lhwmGpuLoadPath.empty()) {
-            g_gpuUsage = LHWM::GetSensorValue(g_lhwmGpuLoadPath);
-        }
-        if (!g_lhwmGpuVramUsedPath.empty()) {
-            // Value is in MB, convert to GB
-            g_vramUsed = LHWM::GetSensorValue(g_lhwmGpuVramUsedPath) / 1024.0f;
-        }
-        if (!g_lhwmGpuVramTotalPath.empty()) {
-            g_vramTotal = LHWM::GetSensorValue(g_lhwmGpuVramTotalPath) / 1024.0f;
-        }
-        if (!g_lhwmCpuPowerPath.empty()) {
-            g_cpuPower = LHWM::GetSensorValue(g_lhwmCpuPowerPath);
-        }
-        if (!g_lhwmGpuPowerPath.empty()) {
-            g_gpuPower = LHWM::GetSensorValue(g_lhwmGpuPowerPath);
-        }
-        if (!g_lhwmCpuFanPath.empty()) {
-            g_cpuFanRpm = LHWM::GetSensorValue(g_lhwmCpuFanPath);
-        }
-        if (!g_lhwmGpuFanPath.empty()) {
-            g_gpuFanRpm = LHWM::GetSensorValue(g_lhwmGpuFanPath);
+        catch (...) {
+            // Silently ignore polling errors
         }
     }
-    catch (...) {
-        // Silently ignore polling errors
-    }
+}
+
+static void StartSensorThread()
+{
+    g_sensorStop.store(false, std::memory_order_relaxed);
+    g_sensorThread = std::thread(SensorWorkerThread);
+}
+
+static void StopSensorThread()
+{
+    g_sensorStop.store(true, std::memory_order_relaxed);
+    if (g_sensorThread.joinable())
+        g_sensorThread.join();
 }
 
 // Switch to a different GPU by index
@@ -3360,19 +3435,35 @@ void CleanupRenderTarget()
 // ═══════════════════════════════════════════════════════════════════════════
 void ShutdownBackends()
 {
+    if (!g_backendsReady) return;
     // Must release app textures before destroying the D3D device (otherwise SRVs dangle).
     ReleaseHeaderIconTextures();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
+    g_backendsReady = false;
     CleanupDeviceD3D();
 }
 
-void InitBackends()
+// Returns false if the device / backends could not be created; callers must not draw then.
+bool InitBackends()
 {
-    CreateDeviceD3D(g_hwnd);
-    ImGui_ImplWin32_Init(g_hwnd);
-    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    if (!CreateDeviceD3D(g_hwnd)) return false;
+    if (!ImGui_ImplWin32_Init(g_hwnd)) return false;
+    if (!ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext)) return false;
     InitHeaderIconTextures();
+    g_backendsReady = true;
+    return true;
+}
+
+// Rebuild device + swapchain + ImGui backends after a driver reset (TDR), driver update
+// or a failed mode switch. The window itself is kept.
+static void RecreateBackends()
+{
+    ShutdownBackends();
+    if (!InitBackends()) {
+        // Nothing sensible left to do: stop the app instead of spinning on a dead device.
+        g_Running = false;
+    }
 }
 
 // Toggle click-through mode on the overlay window
@@ -3384,6 +3475,26 @@ static void SetClickThrough(bool enable)
     else
         style &= ~WS_EX_TRANSPARENT;
     SetWindowLongPtr(g_hwnd, GWL_EXSTYLE, style);
+}
+
+// Hide the overlay from screenshots / screen recordings while keeping it visible on screen.
+// WDA_EXCLUDEFROMCAPTURE (Win10 2004+) makes capture paths (BitBlt/PrintScreen, Snipping Tool,
+// Windows.Graphics.Capture, DXGI duplication / OBS display capture) show what is *behind* the
+// window instead of the window itself. It is per-window and must be re-applied to every new HWND.
+// We deliberately do NOT fall back to WDA_MONITOR: that would paint a black box in captures.
+static void ApplyCaptureExclusion(HWND hwnd)
+{
+    if (!hwnd) return;
+    if (!g_Config.excludeFromCapture) {
+        SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        return;
+    }
+    if (SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
+        g_captureExclSupported = true;
+    } else {
+        g_captureExclSupported = false;   // old Windows: leave the window capturable
+        SetWindowDisplayAffinity(hwnd, WDA_NONE);
+    }
 }
 
 void SwitchToOverlay()
@@ -3407,8 +3518,16 @@ void SwitchToOverlay()
 
     SetLayeredWindowAttributes(g_hwnd, RGB(0,0,0), 255, LWA_ALPHA);
     MARGINS m = { -1 }; DwmExtendFrameIntoClientArea(g_hwnd, &m);
+    ApplyCaptureExclusion(g_hwnd);
 
-    InitBackends();
+    if (!InitBackends()) {
+        MessageBoxW(g_hwnd,
+            locale::ToWide(locale::DialogBody("directx_init_failed", "DirectX 11 initialisation failed.")).c_str(),
+            locale::ToWide(locale::DialogTitle("directx_init_failed", "FPS Overlay")).c_str(),
+            MB_OK | MB_ICONERROR);
+        g_Running = false;
+        return;
+    }
     ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
     AddTrayIcon();
 
@@ -3434,7 +3553,14 @@ void SwitchToConfig()
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
         cx, cy, kConfigDlgOuterW, ch, nullptr, nullptr, g_hInstance, nullptr);
 
-    InitBackends();
+    if (!InitBackends()) {
+        MessageBoxW(g_hwnd,
+            locale::ToWide(locale::DialogBody("directx_init_failed", "DirectX 11 initialisation failed.")).c_str(),
+            locale::ToWide(locale::DialogTitle("directx_init_failed", "FPS Overlay")).c_str(),
+            MB_OK | MB_ICONERROR);
+        g_Running = false;
+        return;
+    }
     g_Config.startWithWindows = QueryStartupTaskExists();   // checkbox mirrors the real task state
     ShowWindow(g_hwnd, SW_SHOW);
     g_Mode = MODE_CONFIG;
@@ -3445,13 +3571,19 @@ void SwitchToConfig()
 // ═══════════════════════════════════════════════════════════════════════════
 static void Present(float r, float g, float b, float a)
 {
+    if (!g_backendsReady || !g_pSwapChain || !g_pd3dDeviceContext || !g_pRenderTargetView)
+        return;
     ImGui::Render();
     const float c[4] = { r, g, b, a };
     g_pd3dDeviceContext->OMSetRenderTargets(1, &g_pRenderTargetView, nullptr);
     g_pd3dDeviceContext->ClearRenderTargetView(g_pRenderTargetView, c);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     // Disable VSync while dragging for instant response (reduces ~16ms latency per frame)
-    g_pSwapChain->Present(g_isDragging ? 0 : 1, 0);
+    HRESULT hr = g_pSwapChain->Present(g_isDragging ? 0 : 1, 0);
+    // Driver reset / GPU hang / failed mode switch: without this the HUD would silently
+    // freeze on the last frame forever and only a restart would fix it.
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+        RecreateBackends();
 }
 
 static ImVec4 ColorByLoad(float v, float warn = 70, float crit = 90)
@@ -3917,6 +4049,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
     InitHeaderIconTextures();
+    g_backendsReady = true;
     g_fontsNeedReload = false;
 
     // ── Timing ──
@@ -3930,6 +4063,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     if (g_Config.autoStart) {
         g_Pending = CMD_START_OVERLAY;
     }
+
+    // ── Worker threads / foreground hook ──
+    StartSensorThread();
+    // Wakes the main loop the instant a different window becomes foreground, so the overlay
+    // reappears immediately instead of after a blind poll interval.
+    g_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+                               ForegroundWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
 
     // ── Main loop ──
     MSG msg = {};
@@ -4389,6 +4529,32 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     ImGui::SliderInt("##txtopac", &g_Config.textOpacity, 20, 100, "%d%%");
                     if (ImGui::IsItemHovered())
                         TooltipWrapped(locale::T("Overlay text transparency (independent of background)."));
+
+                    ImGui::Spacing(); ImGui::Spacing();
+                    ImGui::BeginDisabled(!g_captureExclSupported);
+                    RtlCheckbox(locale::T("Hide overlay from screenshots & recordings"),
+                                &g_Config.excludeFromCapture);
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        TooltipWrapped(!g_captureExclSupported
+                            ? locale::T("Not supported on this Windows version.\n"
+                                        "Needs Windows 10 version 2004 (build 19041) or newer.\n"
+                                        "Use the Ctrl+hide-key manual hide instead.")
+                            : locale::T("The overlay stays visible on your screen but is left out of\n"
+                                        "screenshots and screen recordings (PrintScreen, Snipping Tool,\n"
+                                        "OBS display capture).\n"
+                                        "Some recorders (NVIDIA App, Xbox Game Bar) refuse to record at all\n"
+                                        "while a capture-protected window is on screen - turn this off, or\n"
+                                        "make the recorder capture the game window only.\n"
+                                        "Screen magnifiers and streaming tools will not see it either."));
+
+                    ImGui::Spacing();
+                    RtlCheckbox(locale::T("Reduce OLED burn-in (slow HUD drift)"), &g_Config.burnInShift);
+                    if (ImGui::IsItemHovered())
+                        TooltipWrapped(locale::T("Slowly drifts the whole HUD by a few pixels (64 s / 90 s cycles)\n"
+                                                "so static numbers never sit on the same panel pixels.\n"
+                                                "Imperceptible while reading; harmless on LCD, useful on OLED.\n"
+                                                "Disabled while you CTRL-drag the overlay."));
                 }
                 else if (g_Config.settingsTab == SETTINGS_TAB_TEMPERATURE) {
                     RtlSectionTitle(locale::T("TEMPERATURE"));
@@ -4621,7 +4787,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
             // Hidden state polls at ~3Hz (300ms) — cheap enough to be negligible while
             // keeping re-show latency well under a second.
             bool effectiveVisible = g_OvlVisible;
-            if (g_Config.autoHideOnNonGame)
+            // When our own overlay window happens to be the foreground window (it is made
+            // foreground briefly by the tray / right-click menus), keep the current state
+            // instead of evaluating "is the foreground a game?" against ourselves.
+            if (g_Config.autoHideOnNonGame && fg != g_hwnd)
                 effectiveVisible = effectiveVisible && IsForegroundGame(fg, currentPid);
 
             if (effectiveVisible != g_wasVisible) {
@@ -4629,7 +4798,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 g_wasVisible = effectiveVisible;
             }
 
-            if (!effectiveVisible) { Sleep(300); continue; }
+            if (!effectiveVisible) {
+                // Wait for messages instead of a blind sleep: the foreground WinEvent hook wakes
+                // us the instant a game comes back (re-show latency ~1 frame instead of ~300 ms).
+                // The timeout stays as a safety net.
+                MsgWaitForMultipleObjectsEx(0, nullptr, 300, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                continue;
+            }
             
             // ── Reset FPS when target app changes or closes ──
             if (currentPid != g_lastTargetPid) {
@@ -4678,9 +4853,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
 
                 float gpuElapsed = std::chrono::duration<float>(now - lastGpuTime).count();
                 if (gpuElapsed >= 1.0f) {
-                    // Poll LHWM first (covers AMD, Intel, NVIDIA)
+                    // Ask the sensor worker to poll LHWM (it crosses into .NET; never do
+                    // that on the render thread) instead of calling PollLHWMStats() here.
                     if (g_lhwmAvailable) {
-                        PollLHWMStats();
+                        PublishSensorRequest();
+                        g_sensorPollNow.store(true, std::memory_order_relaxed);
                     }
                     lastGpuTime = now;
                     
@@ -4777,10 +4954,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                 AppendMenu(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuUtf8(m, MF_STRING, IDM_SETTINGS, locale::T("Settings"));
                 AppendMenuUtf8(m, MF_STRING, IDM_EXIT, locale::T("Exit"));
+                HWND prevFg = GetForegroundWindow();
                 SetForegroundWindow(g_hwnd);
                 int cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                                          cursorPt.x, cursorPt.y, 0, g_hwnd, nullptr);
                 DestroyMenu(m);
+                // Hand the foreground back to the game: otherwise our overlay stays foreground
+                // (it would be seen as "not a game" by the auto-hide check) and, worse, the game
+                // loses keyboard input until the player clicks back into it.
+                if (prevFg && prevFg != g_hwnd) SetForegroundWindow(prevFg);
                 switch (cmd) {
                     case IDM_HIDE:       g_OvlVisible = false;           break;
                     case IDM_RESET_POS:
@@ -4858,12 +5040,24 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
             // - When not interacting: set position (either corner preset or saved custom position)
             // - When interacting (ctrlHeld): let ImGui manage position freely for smooth dragging
             // - g_overlayForceCornerSnap: after "Reset Position" menu, snap to corner even if CTRL still held
+            // - Burn-in mitigation: a static HUD parks the same glyphs on the same panel pixels for
+            //   hours, which is what OLED panels dislike. Two slow, incommensurate sinusoids drift the
+            //   whole HUD by 0..4 / 0..3 px (about 0.06 px/s) - imperceptible while reading, but no
+            //   pixel stays lit in exactly the same place. Offsets are non-negative so an edge-flush
+            //   layout (top-centre bar) never gets clipped at the screen border.
+            if (g_Config.burnInShift && !ctrlHeld) {
+                const float jt = (float)ImGui::GetTime();
+                pos = ImVec2(pos.x + 4.0f * (0.5f + 0.5f * sinf(jt * 0.0982f)),   // 64 s cycle
+                             pos.y + 3.0f * (0.5f + 0.5f * sinf(jt * 0.0698f)));  // 90 s cycle
+            }
             {
                 bool forceSnap = g_overlayForceCornerSnap;
                 if (forceSnap)
                     g_overlayForceCornerSnap = false;
                 if (!ctrlHeld || forceSnap) {
-                    ImGui::SetNextWindowPos(pos, hasCustomPos ? ImGuiCond_Once : ImGuiCond_Always, pivot);
+                    // ImGuiCond_Always (not _Once) so the burn-in drift also applies to a
+                    // user-dragged custom position.
+                    ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
                 }
             }
             
@@ -5696,18 +5890,34 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
             }
 
             Present(0, 0, 0, 0);
+
+            // ── Frame pacing ──
+            // Sensor / FPS values refresh at ~1 Hz, so presenting the HUD at display refresh rate
+            // (160+ Hz on a 4K/160 panel) just burns GPU and power while the game is running.
+            // Idle at ~30 fps; keep the full rate while the user interacts so drag/menu stays
+            // instantly responsive.
+            static Clock::time_point s_lastHudFrame = Clock::now();
+            if (!ctrlHeld && !g_isDragging) {
+                const auto spentMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         Clock::now() - s_lastHudFrame).count();
+                const long long kIdleFrameMs = 33;   // ~30 fps
+                if (spentMs < kIdleFrameMs)
+                    Sleep((DWORD)(kIdleFrameMs - spentMs));
+            }
+            s_lastHudFrame = Clock::now();
         }
     }
 
     // ═══ Cleanup ═══
     SaveConfig(g_Config);  // Save settings before exit
     StopEtwSession();
+    StopSensorThread();
     if (g_Mode == MODE_OVERLAY) RemoveTrayIcon();
-    ReleaseHeaderIconTextures();
-    ImGui_ImplDX11_Shutdown();
-    ImGui_ImplWin32_Shutdown();
-    ImGui::DestroyContext();
-    CleanupDeviceD3D();
+    if (g_fgHook) { UnhookWinEvent(g_fgHook); g_fgHook = nullptr; }
+    ShutdownBackends();                        // no-op if the backends never came up
+    if (ImGui::GetCurrentContext())
+        ImGui::DestroyContext();
+    CleanupDeviceD3D();                        // in case initialisation failed half-way
     DestroyWindow(g_hwnd);
     UnregisterClass("FPSOverlay", g_hInstance);
     ShutdownWMI();
@@ -5739,11 +5949,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         return 0;
     case WM_SIZE:
-        if (g_pd3dDevice && wParam != SIZE_MINIMIZED) {
+        if (g_pd3dDevice && g_pSwapChain && wParam != SIZE_MINIMIZED) {
             CleanupRenderTarget();
-            g_pSwapChain->ResizeBuffers(0, (UINT)LOWORD(lParam), (UINT)HIWORD(lParam),
-                                        DXGI_FORMAT_UNKNOWN, 0);
-            CreateRenderTarget();
+            // A failed resize (device lost / mid mode-switch) is recovered in Present().
+            if (SUCCEEDED(g_pSwapChain->ResizeBuffers(0, (UINT)LOWORD(lParam), (UINT)HIWORD(lParam),
+                                                      DXGI_FORMAT_UNKNOWN, 0)))
+                CreateRenderTarget();
         }
         return 0;
     case WM_TRAYICON:
@@ -5766,10 +5977,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             AppendMenuUtf8(m, MF_STRING, IDM_SETTINGS, locale::T("Settings"));
             AppendMenu(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuUtf8(m, MF_STRING, IDM_EXIT, locale::T("Exit"));
+            HWND prevFg = GetForegroundWindow();
             SetForegroundWindow(hWnd);
             int cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                                      pt.x, pt.y, 0, hWnd, nullptr);
             DestroyMenu(m);
+            if (prevFg && prevFg != hWnd) SetForegroundWindow(prevFg);
             // Handle the command directly
             switch (cmd) {
                 case IDM_UPDATE:
@@ -5800,10 +6013,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 AppendMenu(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuUtf8(m, MF_STRING, IDM_SETTINGS, locale::T("Settings"));
                 AppendMenuUtf8(m, MF_STRING, IDM_EXIT, locale::T("Exit"));
+                HWND prevFg = GetForegroundWindow();
                 SetForegroundWindow(hWnd);
                 int cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                                          pt.x, pt.y, 0, hWnd, nullptr);
                 DestroyMenu(m);
+                if (prevFg && prevFg != hWnd) SetForegroundWindow(prevFg);
                 switch (cmd) {
                     case IDM_HIDE:       g_OvlVisible = false;           break;
                     case IDM_RESET_POS:

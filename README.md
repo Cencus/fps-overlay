@@ -53,7 +53,9 @@ A lightweight, no-bloat FPS overlay for Windows. Just stats on your screen while
 - **System tray** — Minimized when running in the background
 - **CTRL + drag / CTRL + right-click menu** — Move the overlay or open hide / settings / exit without affecting other apps
 - **Localization With RTL Support** — Supports 16 languages with RTL support for Arabic, Persian, Urdu, and other RTL languages.
-- **Lightweight** — No installer, no background services, no bloat, ~9 MB portable folder
+- **Capture-clean by default** — Invisible to screenshots and screen recordings (Windows 10 2004+), still visible to your eyes; see [Screenshot / recording exclusion](#screenshot--recording-exclusion)
+- **OLED-friendly** — Optional slow HUD drift so static numbers never burn into the same panel pixels; see [Burn-in protection](#burn-in-protection)
+- **Lightweight on disk** — No installer, no background services, **~9 MB portable folder** (runtime memory ≈ 500 MB, mostly the bundled .NET runtime behind LibreHardwareMonitor — see [Footprint](#footprint))
 
 ## Screenshots
 
@@ -84,7 +86,7 @@ I wanted a simple FPS overlay. That's it. Just FPS, CPU, GPU, RAM stats on my sc
 
 ### So I built my own:
 
-- **~9MB total** — Single .exe plus bundled DLLs, no installer, no background services
+- **~9 MB on disk** — Single .exe plus bundled DLLs, no installer, no background services (runtime memory is ~500 MB because the bundled .NET runtime hosts LibreHardwareMonitor — see [Footprint](#footprint))
 - **C++ with DirectX 11 + Dear ImGui** — As lightweight as it gets
 - **No account required. No telemetry. No "gaming optimization" features. No social integration. No ads. Just stats.**
 
@@ -113,9 +115,83 @@ Or build it yourself [(see below)](#building-from-source).
 | Move overlay | Hover over overlay + hold **CTRL** + drag |
 | Right-click menu | Hover over overlay + hold **CTRL** + right-click |
 | Toggle visibility | Your configured hotkey (default: **Insert**) |
+| Manual hide (screenshot/recording mode) | **CTRL** + your hide hotkey (default: **CTRL + F10**) — hides the overlay *and* pauses all data collection; press again or use the tray menu to resume |
 | Exit | Your configured hotkey (default: **End**) |
 
 > **Note:** The overlay only responds to CTRL when your mouse is hovering over it, so it won't interfere with CTRL shortcuts in other applications.
+
+### Screenshot / recording exclusion
+
+By default the overlay keeps itself out of captures: it stays on your screen, but screenshots and
+screen recordings show whatever is behind it. This uses `SetWindowDisplayAffinity` with
+`WDA_EXCLUDEFROMCAPTURE`, which needs **Windows 10 version 2004 (build 19041) or newer**.
+Toggle it in **Settings → Display → "Hide overlay from screenshots & recordings"**.
+
+| Capture tool | Result |
+|---|---|
+| PrintScreen / Snipping Tool / most screenshot tools | HUD not in the image, no side effects |
+| OBS — Display Capture (WGC or DXGI desktop duplication) | HUD silently skipped, recording works |
+| OBS — Window Capture / Game Capture | HUD never included (captures the game's swapchain only) |
+| NVIDIA App, Xbox Game Bar | May refuse to start recording ("a protected app is blocking capture") — turn the option off, or let the tool capture the game window only |
+| Phone camera / capture card | Records the HUD normally — this only affects software capture paths |
+
+Screen magnifiers and streaming / remote-play tools also do not see the overlay. On older Windows
+builds the checkbox is greyed out; `CTRL` + the hide hotkey remains the fallback.
+
+### Burn-in protection
+
+On OLED panels a static overlay can burn the same glyphs into the panel over months. The setting
+**Settings → Display → "Reduce OLED burn-in (slow HUD drift)"** (on by default) drifts the whole
+HUD by 0–4 px horizontally and 0–3 px vertically, on two slow incommensurate cycles (64 s / 90 s) —
+about 0.06 px/s, so it is imperceptible while reading, but no pixel stays lit in exactly the same
+place. The drift pauses while you `CTRL`-drag the overlay. Harmless on LCD, where it can be turned off.
+
+### Footprint
+
+| Metric | Value |
+|---|---|
+| Install folder | ~9 MB (`overlay.exe` + 2 DLLs + `locales\`) |
+| Working set | ≈ 500 MB |
+| Private commit | ≈ 1.4 GB |
+| Threads | ≈ 100 |
+| CPU, overlay hidden or idle | ≈ 0.3 % of one core |
+| CPU, overlay on screen | 1–2 % of one core (paced, see below) |
+
+The memory is not the overlay itself: LibreHardwareMonitor is .NET, so `LibreHardwareMonitorLib.dll`
+is hosted through the bundled CLR (`lhwm-wrapper.dll`). That is the price of reading CPU/GPU
+sensors without a separate service.
+
+### Performance notes
+
+- **Paced rendering** — the HUD only redraws at ~30 fps while idle (sensor values update at 1 Hz);
+the full display rate is used while you `CTRL`-drag, and nothing is presented while the overlay is
+hidden. Without the cap a 4K/160 Hz panel would be repainted 160 times a second for a static overlay.
+- **Sensor polling runs on a worker thread** — every poll crosses into .NET; doing that on the render
+thread caused frame-time spikes. The renderer only publishes the sensor paths it wants.
+- **Foreground detection is event-driven** — a `WinEventHook(EVENT_SYSTEM_FOREGROUND)` wakes the main
+loop the moment a game comes back, instead of polling. The process name for the current foreground
+window is cached, so there is no per-frame `OpenProcess`.
+- **Device-loss recovery** — if the GPU driver resets (TDR) or is updated mid-session, the D3D11 device
+and swapchain are rebuilt instead of freezing on the last frame.
+
+### config.ini reference
+
+Settings live in `config.ini` next to `overlay.exe` and are written when the overlay exits. The
+interesting keys (everything else is also editable from the settings window):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `[Layout] excludeFromCapture` | `1` | Hide the overlay from screenshots / recordings |
+| `[Layout] burnInShift` | `1` | Slow HUD drift (OLED burn-in protection) |
+| `[Layout] opacity` / `textOpacity` | `85` / `100` | Background / text transparency |
+| `[Layout] overlayScale` | `100` | Text & spacing scale, 50–200 % |
+| `[AutoHide] autoHideOnNonGame` | `1` | Only show the overlay when a game is foreground |
+| `[AutoHide] gameWhitelist` / `gameBlacklist` | empty | Comma-separated exe names (always / never treated as a game) |
+| `[Hotkeys] toggleKey` / `exitKey` / `hideKey` | `Insert` / `End` / `F10` | Virtual-key codes |
+| `[Hotkeys] hideKeyCtrl` | `1` | Require CTRL for the manual-hide hotkey |
+
+If startup seems stuck after installing PawnIO, clear `[App] PawnIORequiresReboot` and the
+`fpsoverlay-pawnio-reboot.state` sidecar next to the executable.
 
 ## Why ETW? Why Admin?
 
@@ -150,8 +226,10 @@ The tradeoff is that ETW requires admin because it's a system-wide kernel tracin
 
 ### Requirements
 
-- Windows 10/11
-- Visual Studio 2022+ Build Tools (with C++ workload)
+- Windows 10/11 (screenshot exclusion needs Windows 10 2004 / build 19041 or newer)
+- Visual Studio **Build Tools for VS 2026 / VS 18** — the project uses `PlatformToolset v145`.
+  On a VS 2022-only machine (v143) either install the newer toolset or change `PlatformToolset`
+  in `FPSOverlay.vcxproj` to `v143` (C++20, `/utf-8`, x64).
 
 ### Build
 
